@@ -107,7 +107,7 @@ def run_session(rig_session, name, scenario, bots, timeout, until=None, during=N
             rig_session.screenshot(acc, os.path.join(folder, f"end_{acc}.png"))
         with open(os.path.join(folder, "bots.txt"), "w") as f:
             f.write(run.report())
-        final = rig_session.finish()
+        final = rig_session.finish({a: x.get("pid") for a, x in applied.items()})
         with open(os.path.join(folder, "final.json"), "w") as f:
             json.dump({"applied": applied, "final": final}, f, indent=1)
         return Outcome(folder, results, final, applied,

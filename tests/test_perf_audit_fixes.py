@@ -107,7 +107,14 @@ class ClassicScaleRotationTests(unittest.TestCase):
         self.assertTrue(all(n <= self._per_scale() + FishingBot._CLASSIC_ROTATING_SCALES for n in per_poll),
                         per_poll)
         self.assertGreater(self.polls, 6)
-        fitting = {t.shape for _, w, h, t, _b in FishingBot._classic_fish_scaled_cache if h <= 360 and w <= 250}
+        # every scale that fits the search bar and is not smaller than any
+        # bubble on this window (the size limits of 2.0.6)
+        win_h = bot.window_manager.get_window_rect()[3]
+        fitting = {t.shape for _, w, h, t, is_bubble in FishingBot._classic_fish_scaled_cache
+                   if h <= 360 and w <= 250
+                   and w >= (FishingBot._CLASSIC_BUBBLE_PICTURE_MIN_WIDTH if is_bubble
+                             else FishingBot._CLASSIC_ICON_MIN_WIDTH) * win_h}
+        self.assertTrue(fitting)
         self.assertEqual(self.shapes, fitting)
 
     def test_windows_with_different_scales_keep_their_own(self):

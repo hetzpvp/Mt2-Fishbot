@@ -79,7 +79,9 @@ def test_inventory_on_page_two_at_start(outcome):
 def test_bait_on_f_keys(outcome):
     # F1 holds Paste: the first key is used up first
     _check_fishing(outcome, "admin3", (PASTE, MINNOW), 800)
-    assert outcome.total("admin3", MINNOW) == 400, "Minnow (F3/F4) used before the Paste ran out"
+    # a Minnow is also a catch: one caught adds to the 400; one used as bait
+    # before the Paste ran out takes from them
+    assert outcome.total("admin3", MINNOW) >= 400, "Minnow (F3/F4) used before the Paste ran out"
 
 
 def test_paste_as_bait(outcome):

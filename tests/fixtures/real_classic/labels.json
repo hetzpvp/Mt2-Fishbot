@@ -17,9 +17,67 @@
   "neighbour_bite_W2.png": false,
   "neighbour_bite_W3.png": false,
   "moon_W4.png": false,
-  "glow_W2.png": false
+  "glow_W2.png": false,
+  "elaris_bite_1.png": true,
+  "elaris_bite_2.png": true,
+  "elaris_bite_3.png": true,
+  "elaris_nobite_start.png": false,
+  "elaris_nobite_cast_landing.png": false,
+  "elaris_nobite_quiet.png": false,
+  "elaris_nobite_float_splash.png": false,
+  "elaris_nobite_reel_back.png": false,
+  "nametag_W1.png": false,
+  "nametag_W2.png": false,
+  "nametag_W3.png": false,
+  "nametag_W4.png": false,
+  "snowflake_W2.png": false,
+  "snowflake_W3.png": false,
+  "snowflake_W4.png": false,
+  "nametag_snow_W3.png": false,
+  "nametag_gm_W1.png": false,
+  "nametag_snow_W1.png": false,
+  "title_bite_W2.png": true,
+  "title_bite_W4.png": true
  },
  "neighbour_note": "neighbour_bite_W*.png: frames where the bot reeled in although its own character had no bite (W3 had no rod); four characters stood on the same spot, so these show the other characters' name tags / bubbles. The bot must not take them for its own bite.",
  "moon_note": "moon_W4.png: real-client test run 2026-11-26, character at the end of the pier: the moon in the night sky matched the bubble picture at 0.74 (a white disc with no icon inside) and the bot reeled in on it.",
- "glow_note": "glow_W2.png: real-client run 2026-11-26, character without a rod: a small white glow in front of the dock matched the bubble picture at 0.71; it does not fill the bubble's disc."
+ "glow_note": "glow_W2.png: real-client run 2026-11-26, character without a rod: a small white glow in front of the dock matched the bubble picture at 0.71; it does not fill the bubble's disc.",
+ "window": {
+  "elaris_bite_1.png": [
+   1040,
+   807
+  ],
+  "elaris_bite_2.png": [
+   1040,
+   807
+  ],
+  "elaris_bite_3.png": [
+   1040,
+   807
+  ],
+  "elaris_nobite_start.png": [
+   1040,
+   807
+  ],
+  "elaris_nobite_cast_landing.png": [
+   1040,
+   807
+  ],
+  "elaris_nobite_quiet.png": [
+   1040,
+   807
+  ],
+  "elaris_nobite_float_splash.png": [
+   1040,
+   807
+  ],
+  "elaris_nobite_reel_back.png": [
+   1040,
+   807
+  ]
+ },
+ "elaris_note": "elaris_*.png: Elaris v1.0 (private server), 1024x768 client in a 1040x807 window, diag 20261129_233338 screen recording (10 fps MJPEG), cut as wait_for_classic_fish reads it (x 395-645, top half). The bubble shows 23:33:53.5-54.8 (frames 147-160); its icon is mirrored against the rig's (fish on the left). 2.0.5's icon picture scored 0.58-0.65 on it and missed the bite. float_splash: the float dips 6 s later (not a bite signal: the bait is lost after it); cast_landing: the splash of the cast; reel_back: the game pulls the line in after the missed bite. Window sizes of these frames are in 'window'.",
+ "nametag_note": "nametag_W*.png: real-client run 2026-11-30 (rig, 800x600, characters with the cyan title 'Chivalric' in the name tag), the frames 2.0.6's first bubble shape check took for a bite about a second after every cast: at the dimmest white cut (85) the gray water around the cyan letters formed a 'bubble' with cyan inside. No bite. The bubble must stand out from what is around it. nametag_snow_W1/W3.png, nametag_gm_W1.png: the second run, after the contrast check: a snowflake on the tag line (the cyan letters at the bottom edge of its glow) and a pale patch on the '[GM-TEAM]' tag. Rejected by the enclosed-cyan and size checks.",
+ "snowflake_note": "snowflake_W*.png: same run, a snowflake (white glow disc) matched the bubble picture without an icon. No bite.",
+ "title_note": "title_bite_W2/W4.png: real bites from the same runs, with the cyan title under the bubble."
 }

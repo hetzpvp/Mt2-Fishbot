@@ -12,6 +12,7 @@ window is somewhere else on each client; the bot finds it by itself.
           before any crate is opened
 """
 
+import re
 import pytest
 
 from session import (CONFIRM_800x600, NORMAL_CRATE, SPECIAL_CRATE, run_session, spot, worms)
@@ -80,7 +81,9 @@ def test_special_first_opens_the_special_crates_first(outcome):
     assert outcome.total("admin2", SPECIAL_CRATE) == 0, outcome.where("admin2")
     assert outcome.total("admin2", NORMAL_CRATE) == 0, outcome.where("admin2")
     assert bot.crates == 18, f"bot counted {bot.crates} of 18 crates" + outcome.where("admin2")
-    opened = [s for _, s in bot.statuses if s.startswith("Open ") and "jigsaw crate" in s]
+    # statuses carry the window tag first ("[W2] Open special jigsaw crate at ...")
+    texts = [re.sub(r"^\[W\d+\]\s*", "", s) for _, s in bot.statuses]
+    opened = [s for s in texts if s.startswith("Open ") and "jigsaw crate" in s]
     assert opened and opened[0].startswith("Open special"), f"first crates: {opened[:4]}" + outcome.where("admin2")
     assert _rewards(outcome, "admin2") == bot.boards, outcome.where("admin2")
 

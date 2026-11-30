@@ -1,7 +1,7 @@
 # Version configuration for MT2 Fishing Bot
 # Update this version number before each release
 
-VERSION = "2.0.5"
+VERSION = "2.0.6"
 
 # Version history:
 # 1.0.0 - Initial release with classic fishing support
@@ -21,3 +21,4 @@ VERSION = "2.0.5"
 #         faster catches, drop fixes, smaller Windows exe
 # 2.0.4 - Jigsaw grid setup fixed on 1080p and larger screens
 # 2.0.5 - Mostly jigsaw fixes: puzzle window found by itself, much faster with several windows, placement and result dialogs; pause and drop fixes
+# 2.0.6 - Classic fishing sees the bite on more servers (bite bubble found by its shape), fewer false bites, tab and pause fixes, jigsaw aim learning

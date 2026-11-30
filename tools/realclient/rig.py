@@ -158,14 +158,26 @@ class RigSession:
         self._env()
         return testrig().status(self.instance)
 
-    def finish(self) -> dict:
+    def finish(self, pids: dict = None) -> dict:
         """Closes the clients, stops the game cores (the DB is then exact) and
-        returns the characters' final state: {account: character}."""
+        returns the characters' final state: {account: character}.
+
+        An account can hold more than one character (one made by hand on
+        the server, for example). ``pids`` ({account: player id}, the ones
+        the scenario was applied to) picks the right one; without it, or
+        when that id is not there, the account's first character (lowest
+        id) is kept."""
         self._env()
         res = testrig().down(self.instance, keep_vm=True, inspect_after=True)
         self.clients = {}
         chars = (res.get("inspect") or {}).get("characters") or []
-        return {c["account"]: c for c in chars}
+        pids = pids or {}
+        out = {}
+        for c in sorted(chars, key=lambda c: c.get("pid") or 0):
+            acc = c["account"]
+            if c.get("pid") == pids.get(acc) or acc not in out:
+                out[acc] = c
+        return out
 
     def close(self) -> None:
         """End of the test run: clients off; the VM off again if it was off."""

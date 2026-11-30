@@ -88,6 +88,7 @@ def game_key(name: str):
 from window_manager import WindowManager, GameRegion
 from fish_detector import FishDetector, DetectionProfile, WindowLearner, abs_diff_max
 from fish_detector import RING_RED, RING_WHITE, ring_color
+from bite_bubble import find_bite_bubble
 from humanize import Humanizer
 from input_backend import create_keyboard_controller, create_mouse_backend
 import screen_capture
@@ -5605,6 +5606,18 @@ class FishingBot:
     # Both measured under gamma 0.6-1.6, 3x3 / 5x5 blur, 0.8-1.5x, JPEG 30.
     _CLASSIC_BUBBLE_MIN_ICON_CONTRAST = 0.25
     _CLASSIC_BUBBLE_MIN_DISC_FILL = 0.65
+    # Smallest width a picture match may have, as a share of the window
+    # height. The bite bubble's disc is ~0.047 of it on every client seen
+    # (29 px at 600, 36-40 px at 807); the bubble picture, a little wider
+    # than the disc, matches real bubbles at 0.052-0.066. On large, bright
+    # windows it also matched white specks and a hat at 0.017-0.033: 1,167
+    # false bites in 15,732 test frames without a bite (the real frames of
+    # tests/fixtures/real_classic scaled 0.6-2.2x, gamma, brightness, blur,
+    # JPEG), 1 with these limits, while 99.9 % of its real matches stay.
+    # Smaller bubbles (a camera zoomed far out) are left to the shape check
+    # (bite_bubble.py, down to 0.025).
+    _CLASSIC_ICON_MIN_WIDTH = 0.03
+    _CLASSIC_BUBBLE_PICTURE_MIN_WIDTH = 0.045
 
     @staticmethod
     def _bubble_has_icon(patch_gray: np.ndarray, picture: np.ndarray) -> bool:
@@ -5709,7 +5722,7 @@ class FishingBot:
 
         frame = None
         with diag.loop("wait for classic fish", tag=self.diag_tag, timeout=timeout,
-                       columns=("best", "scale", "scales", "accept"), last_scale=last_scale) as lp:
+                       columns=("best", "scale", "scales", "accept", "bubble"), last_scale=last_scale) as lp:
             while self.running and perf_counter() - start_time < timeout:
                 if self.paused:
                     # What happens while the player has the controls says
@@ -5738,9 +5751,29 @@ class FishingBot:
                         time.sleep(0.05)
                         start_time += perf_counter() - poll_start
                         continue
+                    # The bubble by its shape and colours first (a few ms, and
+                    # it does not depend on how a server draws the icon: see
+                    # bite_bubble.py). The pictures below stay for captures
+                    # without colour and blurred ones.
+                    bubble = find_bite_bubble(frame, win_w, win_h, crop_left)
+                    if bubble is not None:
+                        lp.count("bubble_shape")
+                        lp.frame(best=1.0, scale=None, scales=0, accept=ACCEPT_THRESHOLD,
+                                 bubble=f"{bubble['size']}/{bubble['solidity']}/{bubble['cyan']}/{bubble['contrast']}@{bubble['cut']}")
+                        lp.set("result", f"found by shape: {bubble}")
+                        diag.first("classic_fish", frame, tag=self.diag_tag, note=f"bubble shape {bubble}")
+                        diag.log("DECISION", f"classic fish found (bubble shape: size {bubble['size']} of the window "
+                                             f"height, solidity {bubble['solidity']}, cyan {bubble['cyan']}, contrast {bubble['contrast']}, "
+                                             f"white cut {bubble['cut']} at ({bubble['x']},{bubble['y']})): waiting "
+                                             f"classic_fishing_delay {self.config.get('classic_fishing_delay', 3.0)}s "
+                                             f"before reeling in", tag=self.diag_tag)
+                        return self._classic_bite_seen(seen_at, start_time, None, 1.0)
+
                     frame_gray = cvtColor(frame, BGR2GRAY)
 
                     f_h, f_w = frame_gray.shape
+                    min_icon_w = self._CLASSIC_ICON_MIN_WIDTH * win_h
+                    min_bubble_w = self._CLASSIC_BUBBLE_PICTURE_MIN_WIDTH * win_h
 
                     # Multi-scale template matching (uses pre-computed scaled templates)
                     best_match_val = 0.0
@@ -5757,6 +5790,10 @@ class FishingBot:
                     for scale, new_w, new_h, scaled_template, is_bubble in scaled_templates:
                         # Skip if scaled template is larger than current cropped frame
                         if new_h > f_h or new_w > f_w:
+                            continue
+                        # Smaller than any bubble on this window: matched
+                        # white specks only (see _CLASSIC_ICON_MIN_WIDTH)
+                        if new_w < (min_bubble_w if is_bubble else min_icon_w):
                             continue
 
                         result = match_template(frame_gray, scaled_template, TM_CCOEFF_NORMED)
@@ -5789,35 +5826,7 @@ class FishingBot:
                                              f"{ACCEPT_THRESHOLD} at scale {best_scale}): waiting "
                                              f"classic_fishing_delay {self.config.get('classic_fishing_delay', 3.0)}s "
                                              f"before reeling in", tag=self.diag_tag)
-                        bite = seen_at - start_time
-                        if bite > self._longest_classic_bite:
-                            self._longest_classic_bite = bite
-                            diag.log("DECISION", f"longest classic bite so far: {bite:.1f}s after the cast "
-                                                 f"(bite wait now {self._classic_bite_timeout():.1f}s)",
-                                     tag=self.diag_tag)
-                        # Persist the winning scale for the next poll/cast
-                        self._classic_scale = best_scale
-                        FishingBot._classic_fish_last_scale = best_scale
-                        # Start timer IMMEDIATELY after detection (configurable delay)
-                        delay = self.config.get('classic_fishing_delay', 3.0)
-                        # The bite does not wait for the bot: the reel moment
-                        # is fixed in real time. A pause neither restarts nor
-                        # extends it (a restart reeled in a whole delay late);
-                        # the caller reels in after the resume. It counts from
-                        # the frame the icon was seen on, not from the end of
-                        # the match: matching took 5-50 ms (all scales on the
-                        # first bite), which moved the reel around by as much.
-                        reel_at = seen_at + delay - 0.05   # monotonic: a clock change must not skew it
-                        self._classic_seen_at = seen_at
-                        while perf_counter() < reel_at:
-                            if not self.running:
-                                return False  # Bot stopped during delay
-                            if self.paused:
-                                self._was_paused = True
-                            time.sleep(min(0.05, max(0.0, reel_at - perf_counter())))
-                        if self.on_status_update:
-                            self.on_status_update(f"[W{self.bot_id+1}] Classic fish detected (confidence: {best_match_val:.2f}, scale: {best_scale:.1f}x, delay: {delay}s)")
-                        return True
+                        return self._classic_bite_seen(seen_at, start_time, best_scale, best_match_val)
                 
                     time.sleep(0.02)  # Fast polling
                 except Exception as e:
@@ -5834,6 +5843,41 @@ class FishingBot:
             self.on_status_update(f"[W{self.bot_id+1}] Classic fish detection timeout")
         return False
     
+    def _classic_bite_seen(self, seen_at: float, start_time: float, scale, confidence: float) -> bool:
+        """A bite was seen on the frame grabbed at ``seen_at`` (perf_counter):
+        notes the bite time, keeps the picture ``scale`` (None: found by the
+        bubble's shape) and waits classic_fishing_delay from that frame.
+        True to reel in, False when the bot was stopped meanwhile."""
+        bite = seen_at - start_time
+        if bite > self._longest_classic_bite:
+            self._longest_classic_bite = bite
+            diag.log("DECISION", f"longest classic bite so far: {bite:.1f}s after the cast "
+                                 f"(bite wait now {self._classic_bite_timeout():.1f}s)",
+                     tag=self.diag_tag)
+        if scale is not None:
+            # Persist the winning scale for the next poll/cast
+            self._classic_scale = scale
+            FishingBot._classic_fish_last_scale = scale
+        delay = self.config.get('classic_fishing_delay', 3.0)
+        # The bite does not wait for the bot: the reel moment is fixed in
+        # real time. A pause neither restarts nor extends it (a restart
+        # reeled in a whole delay late); the caller reels in after the
+        # resume. It counts from the frame the bite was seen on, not from
+        # the end of the match: matching took 5-50 ms (all scales on the
+        # first bite), which moved the reel around by as much.
+        reel_at = seen_at + delay - 0.05   # monotonic: a clock change must not skew it
+        self._classic_seen_at = seen_at
+        while time.perf_counter() < reel_at:
+            if not self.running:
+                return False  # Bot stopped during delay
+            if self.paused:
+                self._was_paused = True
+            time.sleep(min(0.05, max(0.0, reel_at - time.perf_counter())))
+        if self.on_status_update:
+            how = "bubble shape" if scale is None else f"confidence: {confidence:.2f}, scale: {scale:.1f}x"
+            self.on_status_update(f"[W{self.bot_id+1}] Classic fish detected ({how}, delay: {delay}s)")
+        return True
+
     def _wait_while_paused(self) -> bool:
         """Holds still while paused (between steps of a longer job, so F5
         takes effect before the next click). False when stopped."""
