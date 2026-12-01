@@ -227,9 +227,10 @@ class IgnoredPositionsWindow(DebugWindow):
 
                 # Capture the right-side inventory strip (same region the bot scans)
                 import inventory_layout
-                (inv_x, inv_y, inv_w, inv_h), _ = inventory_layout.strip_rect(
+                found = getattr(self.bot, "_inv_rect", None)   # the strip the bot reads (grid found or not)
+                (inv_x, inv_y, inv_w, inv_h) = found or inventory_layout.strip_rect(
                     self.bot.config, win_width, win_height,
-                    self.bot._inventory_width, self.bot._inventory_y_offset)
+                    self.bot._inventory_width, self.bot._inventory_y_offset)[0]
                 inventory_frame = self.sct.grab(inv_x, inv_y, inv_w, max(0, inv_h))
 
             except Exception as e:

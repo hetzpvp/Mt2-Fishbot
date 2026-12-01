@@ -53,6 +53,12 @@ MODE_AUTO = "auto"
 MODE_SCREEN = "screen"
 MODE_WINDOW = "window"
 
+# One thread at a time opens its desktop-copy connection. Four bots opening
+# theirs at the same moment aborted the whole process inside libxcb (mss
+# 10.2's X11 setup, rig run 2026-12-01 under heavy load): an abort no Python
+# code can catch. Each bot opens one once, so the wait costs nothing.
+_MSS_OPEN_LOCK = threading.Lock()
+
 
 def frame_usable(frame) -> bool:
     """False for a capture that shows nothing: missing, empty, black or one
@@ -136,6 +142,39 @@ def frames_agree(a: np.ndarray, b: np.ndarray, cells: int = 8, tolerance: float 
     return good >= cells * cells * min_share
 
 
+def tone_curve(src: np.ndarray, dst: np.ndarray) -> Optional[np.ndarray]:
+    """The brightness curve that takes ``src``'s gray levels to ``dst``'s
+    (median per level, made monotonic): a 256-entry LUT, or None when the
+    two cannot be compared."""
+    if src is None or dst is None or src.shape[:2] != dst.shape[:2] or src.size == 0:
+        return None
+    s = cv2.cvtColor(np.ascontiguousarray(src[:, :, :3]), cv2.COLOR_BGR2GRAY).ravel()
+    d = cv2.cvtColor(np.ascontiguousarray(dst[:, :, :3]), cv2.COLOR_BGR2GRAY).ravel().astype(np.float32)
+    counts = np.bincount(s, minlength=256)
+    levels = np.nonzero(counts >= 8)[0]
+    if len(levels) < 16:
+        return None
+    order = np.argsort(s, kind="stable")
+    starts = np.concatenate(([0], np.cumsum(counts)))
+    med = np.array([float(np.median(d[order[starts[v]:starts[v + 1]]])) for v in levels])
+    med = np.maximum.accumulate(med)
+    return np.clip(np.interp(np.arange(256), levels, med), 0, 255).astype(np.uint8)
+
+
+def brighter_by_tone(bright: np.ndarray, plain: np.ndarray, gain: float = 8.0) -> Optional[float]:
+    """Is ``bright`` the same picture as ``plain``, only brighter (a desktop
+    copy under Windows HDR next to the window's own render)? Returns how
+    much brighter its mid-tones are (gray levels), or None when it is not."""
+    lut = tone_curve(plain, bright)
+    if lut is None:
+        return None
+    mapped = cv2.LUT(np.ascontiguousarray(plain[:, :, :3]), lut)
+    if not frames_agree(mapped, bright):
+        return None
+    lift = float(np.mean(lut[64:192].astype(np.float32) - np.arange(64, 192)))
+    return lift if lift >= gain else None
+
+
 def frames_agree_detail(a, b, cells: int = 8, tolerance: float = 12.0) -> str:
     """Why frames_agree said what it said (diagnostics only, same rules)."""
     if a is None or b is None:
@@ -202,6 +241,12 @@ class WindowCapture:
         self._full = None          # last full-window render (BGRA)
         self._full_time = 0.0
         self._last_error_log = 0.0
+        # Windows HDR on the game's monitor (platforms.native.display_color):
+        # None until read. Under HDR a desktop copy of the SDR game comes out
+        # too bright; the window's own render is then read instead.
+        self.display_color: Optional[dict] = None
+        self._color_checked = False
+        self.prefer_render = False
         diag.log("CAPTURE", f"capture mode requested={requested_raw!r} using={mode!r} "
                             f"window_render_trusted={self.window_trusted} verify_attempts={self._verify_left}",
                  tag=self.diag_tag)
@@ -218,7 +263,10 @@ class WindowCapture:
                      tag=self.diag_tag)
             return None
 
-        if self.window_trusted and (self.requested == MODE_WINDOW or not self._screen_is_reliable()):
+        if not self._color_checked:
+            self._check_display_color()
+        if self.window_trusted and (self.requested == MODE_WINDOW or self.prefer_render
+                                    or not self._screen_is_reliable()):
             frame = self._grab_window(rel_left, rel_top, width, height)
             if frame is not None or self.requested == MODE_WINDOW:
                 if diag.ENABLED:
@@ -313,6 +361,18 @@ class WindowCapture:
             rendered = self._render_window()
             screen = self._grab_screen(0, 0, win_w, win_h) if rendered is not None else None
             agree = frames_agree(rendered, screen)
+            if not agree and self.hdr_on:
+                # Windows HDR: the desktop copy is the same picture, brighter.
+                # The window render is the game's own SDR picture.
+                lift = brighter_by_tone(screen, rendered)
+                if lift is not None:
+                    agree = True
+                    self.prefer_render = True
+                    self._log("Capture: Windows HDR is on and the desktop copy comes out too bright — "
+                              "reading the game window directly")
+                    diag.log("CAPTURE", f"HDR: desktop copy brighter than the window render by {lift:.0f} "
+                                        f"gray levels in the mid-tones, same picture otherwise: the window "
+                                        f"render is read for every capture", tag=self.diag_tag)
             if diag.ENABLED:
                 diag.log("CAPTURE", f"verify attempt {self._VERIFY_ATTEMPTS - self._verify_left}/"
                                     f"{self._VERIFY_ATTEMPTS}: agree={agree} foreground="
@@ -335,7 +395,44 @@ class WindowCapture:
         if self._verify_left <= 0:
             self._log("Capture: per-window render not usable on this client — "
                       "using screen capture, keep game windows uncovered")
+            self._warn_hdr()
         return False
+
+    @property
+    def hdr_on(self) -> bool:
+        if not self._color_checked:
+            self._check_display_color()
+        return bool(self.display_color and self.display_color.get("hdr"))
+
+    def _check_display_color(self) -> None:
+        """Reads once whether Windows HDR is on for the game's monitor."""
+        query = getattr(platforms.native, "display_color", None) if platforms.native is not None else None
+        try:
+            hwnd = platforms.window_handle(getattr(self.window_manager, "selected_window", None))
+        except Exception:
+            hwnd = None
+        if query is None or not hwnd:
+            self._color_checked = query is None   # no window yet: asked again on the next grab
+            return
+        self._color_checked = True
+        try:
+            self.display_color = query(hwnd)
+        except Exception:
+            diag.exc("display colour query", tag=self.diag_tag)
+            self.display_color = None
+        diag.log("CAPTURE", f"display colour of the game's monitor: {self.display_color}", tag=self.diag_tag)
+        if self.hdr_on and self.requested == MODE_SCREEN:
+            self._warn_hdr()
+
+    def _warn_hdr(self) -> None:
+        if not self.hdr_on or self.prefer_render:
+            return
+        white = (self.display_color or {}).get("sdr_white_nits")
+        self._log("Capture: Windows HDR is on for the game's monitor"
+                  + (f" (SDR content brightness {white:.0f} nits)" if white else "")
+                  + " and only the desktop copy can be read: it comes out too bright and the bot can miss "
+                    "what it looks for. Turn HDR off for that monitor (Settings > System > Display > HDR), "
+                    "or set capture to 'window' if the game window renders.")
 
     _COVER_CHECK_EVERY = 0.25   # seconds a foreground-cover verdict is reused
 
@@ -431,7 +528,8 @@ class WindowCapture:
         try:
             win_left, win_top, _, _ = self.window_manager.get_window_rect()
             if self._sct is None:
-                self._sct = mss()
+                with _MSS_OPEN_LOCK:
+                    self._sct = mss()
             shot = self._sct.grab({"left": win_left + rel_left, "top": win_top + rel_top,
                                    "width": width, "height": height})
             # BGRA buffer sliced straight to contiguous BGR — no cvtColor pass.

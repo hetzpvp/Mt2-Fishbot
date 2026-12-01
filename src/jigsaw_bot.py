@@ -381,6 +381,8 @@ class JigsawBot:
         # The last crate click brought up its dialog (and Yes went out): True;
         # it did not: False; nothing could be clicked (window not in front): None.
         self._crate_dialog_seen: Optional[bool] = True
+        self._dialog_seen_as: Optional[str] = None   # the wait that saw the last dialog ("dialog" / "late dialog")
+        self._crate_dialog_as: Optional[str] = None  # ... for the last crate's "Open this box?"
         self._no_dialog_rounds = 0      # rounds in a row whose crate never brought up a dialog
         # This bot holds input_lock for its whole round (see _begin_round_hold).
         self._round_held = False
@@ -811,10 +813,14 @@ class JigsawBot:
                         self._pause("a dialog stays open over the Confirm button (or something covers "
                                     "it) — close it by hand, check the Confirm coordinate, then resume")
                         continue
-                    diag.log("DECISION", "a dialog is still open before the crate click: confirming it first",
+                    result_ok = self._result_dialog_left_open()
+                    diag.log("DECISION", "a dialog is still open before the crate click: confirming it first"
+                             + (f" (the result dialog: its OK at {result_ok})" if result_ok else ""),
                              tag=self.diag_tag)
                     self._status("A dialog from the last round is still open; confirming it first")
-                    self._click_window_point(self.confirm_button_pos, "Confirm the dialog left open",
+                    self._click_window_point(result_ok or self.confirm_button_pos,
+                                             "Confirm the result dialog left open" if result_ok
+                                             else "Confirm the dialog left open",
                                              park_at=self._parked_point())
                     self._check_hand = self._parked_point()
                     self._end_round_hold()
@@ -870,6 +876,16 @@ class JigsawBot:
                     cursor_rel = self._park_cursor(cursor_rel)
                     time.sleep(retry_delay)
                     piece = self._look_for_piece(cursor_rel, max_detection_retries, retry_delay)
+                elif piece.piece_id is None and piece.colored_pixels > 0 and not self.dry_run:
+                    # Something colored but no piece: the piece may just be
+                    # late (rig run 20261201_000114: the game drew it after
+                    # the look, and the bot discarded a piece it then knew
+                    # at 0.89). One longer look before anything is
+                    # discarded: rare, and cheaper than a lost piece.
+                    late_wait = max(0.0, float(self.config.get("jigsaw_late_piece_wait", 1.0)))
+                    diag.log("DECISION", f"colored but unknown at the cursor after the crate: looking once "
+                                         f"more for up to {late_wait:g} s", tag=self.diag_tag)
+                    piece = self._look_for_piece(cursor_rel, 2, late_wait)
 
             if not self.running:
                 return
@@ -909,6 +925,8 @@ class JigsawBot:
                 time.sleep(action_delay)
                 continue
             self._unknown_streak = 0
+            if crate_opened:
+                self._learn_yes_look()
 
             spec = self._resolve_piece(piece.piece_id, piece.figure_index, section)
             if DEBUG_PRINTS or diag.ENABLED:
@@ -1104,19 +1122,47 @@ class JigsawBot:
         page tabs, or the fixed right-hand strip without tabs. Positions
         found in a capture of it are relative to its corner."""
         _, _, win_width, win_height = self.window_manager.get_window_rect()
-        rect, source = inventory_layout.strip_rect(
-            self.config, win_width, win_height, self._inventory_width, self._inventory_y_offset)
+        locator = getattr(self, "_grid_locator", None)
+        if locator is None:
+            locator = self._grid_locator = inventory_layout.GridLocator()
+        rect, source = locator.strip(self.config, win_width, win_height, self.capture.grab,
+                                     self._inventory_width, self._inventory_y_offset)
+        if locator.grid is not None and abs(locator.grid.scale - self.detector.ui_scale) > 0.01:
+            # The game is drawn at another size (display scaling): the puzzle
+            # window's pictures and offsets follow the inventory's slot pitch
+            diag.log("STATE", f"interface scale {locator.grid.scale:g} (inventory slots of {locator.grid.pitch:g} px)",
+                     tag=self.diag_tag)
+            self.detector.ui_scale = locator.grid.scale
         if rect != self._inv_rect:
-            diag.log("STATE", f"inventory strip rect={rect} (from {source}; was {self._inv_rect})",
+            diag.log("STATE", f"inventory strip rect={rect} (from {source}; was {self._inv_rect}; "
+                              f"{locator.last_detail})",
                      tag=self.diag_tag)
             self._inv_rect = rect
         return rect
 
+    def _ui_scale(self) -> float:
+        """The interface scale read from the inventory grid (see FishingBot._ui_scale)."""
+        grid = getattr(getattr(self, "_grid_locator", None), "grid", None)
+        return 1.0 if grid is None or abs(grid.scale - 1.0) < 0.01 else grid.scale
+
     def capture_inventory_area(self) -> np.ndarray:
+        """The inventory strip at 1:1: shrunk back when the game is drawn
+        larger (positions in it go through _strip_point)."""
         frame = self.capture.grab(*self._inventory_rect())
         if frame is None:
             return np.zeros((100, 100, 3), dtype=np.uint8)
+        scale = self._ui_scale()
+        if scale != 1.0:
+            h, w = frame.shape[:2]
+            frame = cv2.resize(frame, (max(1, int(round(w / scale))), max(1, int(round(h / scale)))),
+                               interpolation=cv2.INTER_AREA)
         return frame
+
+    def _strip_point(self, inventory_pos) -> Tuple[int, int]:
+        """Window point of a position in the (1:1) inventory strip."""
+        strip_x, strip_y, _, _ = self._inv_rect or self._inventory_rect()
+        scale = self._ui_scale()
+        return (int(round(strip_x + inventory_pos[0] * scale)), int(round(strip_y + inventory_pos[1] * scale)))
 
     def capture_window_region(self, rel_x: int, rel_y: int, width: int, height: int) -> np.ndarray:
         _, _, win_width, win_height = self.window_manager.get_window_rect()
@@ -1428,7 +1474,7 @@ class JigsawBot:
         try:
             # A minimized window has no room for the strip (negative size).
             x, y, w, h = self._inventory_rect()
-            frame = self.capture.grab(x, y, w, h) if w > 0 and h > 0 else None
+            frame = self.capture_inventory_area() if w > 0 and h > 0 else None
         except Exception:
             diag.exc(tag=self.diag_tag)
             return None
@@ -1659,7 +1705,7 @@ class JigsawBot:
             return True
         cursor_settle = float(self.config.get("timing_cursor_settle", 0.008))
         action_delay = float(self.config.get("jigsaw_action_delay", 0.08))
-        strip_x, strip_y, _, _ = self._inv_rect or self._inventory_rect()
+        point = self._strip_point(inventory_pos)
         park = self._parked_point()
         # Coalesce both clicks into a single lock hold so other bots aren't starved
         # by a back-to-back claim/release; activation happens once for both clicks.
@@ -1667,8 +1713,8 @@ class JigsawBot:
             if not self._focus():
                 return False
             win_left, win_top, _, _ = self.window_manager.get_window_rect()   # after the focus
-            inv_x = win_left + strip_x + inventory_pos[0]
-            inv_y = win_top + strip_y + inventory_pos[1]
+            inv_x = win_left + point[0]
+            inv_y = win_top + point[1]
             slot_x = win_left + slot_pos[0]
             slot_y = win_top + slot_pos[1]
             switched = self._switched
@@ -1712,8 +1758,7 @@ class JigsawBot:
         be on the cursor: put it back where it came from (that place is free
         now), check it is there, and pause either way — the player has to
         see why the slot does not take it."""
-        strip_x, strip_y, _, _ = self._inv_rect or self._inventory_rect()
-        back_point = (strip_x + inventory_pos[0], strip_y + inventory_pos[1])
+        back_point = self._strip_point(inventory_pos)
         self._click_window_point(back_point, f"Put {section} jigsaw crate back into the inventory", park_at=park)
         time.sleep(max(float(self.config.get("jigsaw_action_delay", 0.08)), 0.05))
         back = section in self._find_inventory_crates(self.capture_inventory_area(), {section})
@@ -2051,11 +2096,31 @@ class JigsawBot:
         # Dialog-sized on every read, not just "changed": the world behind the
         # button shifts the patch by 15-19 for good once something moved
         # there, and a confirm on no dialog is a click into the game world.
-        up = dialog_watch.still_up(self._dialog_grab, self.confirm_button_pos, baseline)
+        up = dialog_watch.still_up(self._dialog_grab, self.confirm_button_pos, baseline,
+                                   what=self._YES_LOOK, owner=self.bot_id)
         diag.log("DECISION", f"no piece after the crate: confirm area change {change} -> dialog "
                              f"{'still up: confirm again' if up else 'not up: no second confirm'}",
                  tag=self.diag_tag)
         return up
+
+    # The look of the Yes dialog ("Open this box?") at the Confirm point, learned
+    # from crates that really opened. With it, a dialog left open is known by
+    # its look, not only by a dialog-sized change from an old picture of the
+    # area: the world behind it had shifted that to 23.6 on the rig (run
+    # 20261130_231751, threshold 25), a lost Yes went unnoticed and the
+    # "discard" then clicked Yes on that dialog.
+    _YES_LOOK = "yes dialog"
+
+    def _learn_yes_look(self) -> None:
+        """The crate's dialog was real (a piece came after its Yes): keep its look."""
+        if self.dry_run or self.confirm_button_pos is None or not self._crate_dialog_as:
+            return
+        drift = dialog_watch.confirm(self.confirm_button_pos, self._crate_dialog_as, owner=self.bot_id,
+                                     as_what=self._YES_LOOK)
+        self._crate_dialog_as = None
+        if drift is not None and drift >= dialog_watch.SAME_DIALOG / 2:
+            diag.log("STATE", f"Yes dialog look at {self.confirm_button_pos} relearned, {drift:.1f} from the last one",
+                     tag=self.diag_tag)
 
     def _stale_dialog_up(self) -> bool:
         """Is a dialog still open over the Confirm button before a crate is
@@ -2071,7 +2136,8 @@ class JigsawBot:
         parked = self._parked_point()
         if parked is not None and self._cursor_over_confirm_area():
             self._park_cursor(parked)   # nothing held now: just off the watched area
-        return dialog_watch.still_up(self._dialog_grab, self.confirm_button_pos, self._confirm_clear)
+        return dialog_watch.still_up(self._dialog_grab, self.confirm_button_pos, self._confirm_clear,
+                                     what=self._YES_LOOK, owner=self.bot_id)
 
     def _cursor_over_confirm_area(self) -> bool:
         """Could the cursor be drawn over the watched Confirm area? Only then
@@ -2097,7 +2163,7 @@ class JigsawBot:
         the world (diag 20261122_093507). Real dialogs: 38-45."""
         return dialog_watch.wait(self._dialog_grab, self.confirm_button_pos, baseline, timeout,
                                  lambda: self.running, minimum=minimum, what=what, tag=self.diag_tag,
-                                 strong_only=True)
+                                 strong_only=True, owner=self.bot_id)
 
     def _wait_for_dialog(self, baseline: Optional[np.ndarray], minimum: float,
                          click_again: Optional[Callable[[], None]] = None) -> bool:
@@ -2122,8 +2188,10 @@ class JigsawBot:
         # Real client: every dialog that came at all was there within 45 ms
         # (1800 waits, diag 20261122_132850); a lost click cost the full wait.
         timeout = float(self.config.get("jigsaw_dialog_wait_timeout", 0.3))
+        self._dialog_seen_as = None
         if self._dialog_up_within(baseline, timeout, "dialog", minimum):
             self._confirm_clear = baseline   # a dialog came up over it: it was clear
+            self._dialog_seen_as = "dialog"
             return True
         if not self.running:
             return False
@@ -2144,6 +2212,7 @@ class JigsawBot:
                      tag=self.diag_tag)
         if self._dialog_up_within(baseline, late, "late dialog"):
             self._confirm_clear = baseline
+            self._dialog_seen_as = "late dialog"
             return True
         return False
 
@@ -2562,6 +2631,8 @@ class JigsawBot:
                     self._click_window_point(target, "Confirm jigsaw result", park_at=self._parked_point())
                     if target != configured and ok_pos is None and before is not None:
                         self._check_result_gone(before, target)
+                    elif target in baselines:
+                        self._check_result_gone_at(target, baselines[target])
                     time.sleep(float(self.config.get("jigsaw_action_delay", 0.08)))
                     return
                 time.sleep(poll_interval)
@@ -2725,6 +2796,32 @@ class JigsawBot:
                      tag=self.diag_tag)
             self._click_window_point(point, "Confirm jigsaw result (again)", park_at=self._parked_point())
 
+    def _check_result_gone_at(self, point: Tuple[int, int], baseline: np.ndarray) -> None:
+        """After the OK click at the saved OK point: still dialog-sized there
+        (every read) a moment later means the click was lost; it is clicked
+        once more. Rig run 20261201_122507: the OK click was not taken, the
+        result dialog stayed, the next round clicked the crate dialog's
+        Confirm point on its body twice and paused."""
+        deadline = time.perf_counter() + float(self.config.get("jigsaw_result_gone_timeout", 1.2))
+        while self.running and time.perf_counter() < deadline:
+            time.sleep(0.15)
+            if not dialog_watch.still_up(self._dialog_grab, point, baseline, reads=2):
+                return
+        if self.running:
+            diag.log("DECISION", f"result dialog still up after the OK click at {point}: clicking again",
+                     tag=self.diag_tag)
+            self._click_window_point(point, "Confirm jigsaw result (again)", park_at=self._parked_point())
+
+    def _result_dialog_left_open(self) -> Optional[Tuple[int, int]]:
+        """The saved OK point when the result dialog still shows there (a lost
+        OK click), else None. Its baseline is from the last round's start."""
+        points = self._result_points()
+        for point, baseline in (self._result_baseline or {}).items():
+            if baseline is not None and point in points \
+                    and dialog_watch.still_up(self._dialog_grab, point, baseline):
+                return point
+        return None
+
     def _open_crate_and_confirm(self, crate_point: Tuple[int, int], section: str) -> Optional[Tuple[int, int]]:
         """Open a crate, confirm it, and park the cursor with one foreground lock hold."""
         self._status(f"Open {section} jigsaw crate at ({crate_point[0]}, {crate_point[1]})")
@@ -2771,6 +2868,7 @@ class JigsawBot:
             if not self.running:
                 return parked   # stopped while waiting: leave the dialog alone
             self._crate_dialog_seen = dialog_up
+            self._crate_dialog_as = self._dialog_seen_as if dialog_up else None
             if not dialog_up:
                 # No dialog came — or the confirm area could not be read
                 # (no baseline), so there is no telling: a confirm click

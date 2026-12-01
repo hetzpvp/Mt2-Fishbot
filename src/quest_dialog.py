@@ -67,12 +67,34 @@ class QuestDialog:
         return abs(self.text_px - other.text_px) <= tolerance
 
 
+# A capture whose black came out lifted (Windows HDR: SDR content read back
+# washed out): the letterbox rows are still one flat color, just not 0.
+_LIFTED_BLACK_MAX = 70          # highest black level taken for a lifted one
+_FLAT_ROW = 6                   # max - min of a letterbox row
+
+
+def black_level(frame: np.ndarray) -> int:
+    """The capture's black: the level of a flat first and last row (the
+    letterbox), when they are flat and dark; else 0."""
+    if frame is None or frame.ndim != 3 or frame.shape[0] < 4:
+        return 0
+    rows = frame[[0, -1], :, :3]
+    if int(rows.max()) - int(rows.min()) > _FLAT_ROW or int(rows.max()) > _LIFTED_BLACK_MAX:
+        return 0
+    return int(rows.max())
+
+
 def letterbox(frame: np.ndarray) -> Tuple[int, int]:
     """Black rows at the top and at the bottom of the frame (BGR or BGRA)."""
     if frame is None or frame.ndim != 3 or frame.size == 0:
         return 0, 0
-    row_max = frame[:, :, :3].max(axis=(1, 2))
-    dark = row_max <= _BLACK
+    pix = frame[:, :, :3]
+    row_max = pix.max(axis=(1, 2))
+    black = black_level(frame)
+    if black > _BLACK:
+        dark = (row_max <= black + _BLACK) & (row_max.astype(np.int16) - pix.min(axis=(1, 2)) <= _FLAT_ROW)
+    else:
+        dark = row_max <= _BLACK
     h = len(dark)
     top = h if dark.all() else int(np.argmin(dark))
     bottom = h if dark.all() else int(np.argmin(dark[::-1]))
@@ -182,7 +204,29 @@ def _bars(gray: np.ndarray, board: Rect) -> Tuple[Rect, ...]:
 
 
 def find(frame: Optional[np.ndarray]) -> Optional[QuestDialog]:
-    """The quest dialog in a BGR(A) frame of the whole game window, or None."""
+    """The quest dialog in a BGR(A) frame of the whole game window, or None.
+    A capture with other levels (Windows HDR: washed out or over-exposed)
+    gets a second look with its levels stretched to the game's."""
+    found = _find(frame)
+    if found is not None or frame is None or frame.ndim != 3:
+        return found
+    black = black_level(frame)
+    pix = frame[:, :, :3].astype(np.float32)
+    white = float(np.percentile(pix, 99.97))    # the bright text: a few hundred pixels
+    if white - black < 60:
+        return None
+    if black <= _BLACK and white >= 250:
+        # black and white where the game has them: over-exposed mid-tones,
+        # the board's gray line drawn lighter
+        return _find(frame, line_max=_LINE_MAX_BRIGHT)
+    stretched = np.clip((pix - black) * (255.0 / (white - black)), 0, 255).astype(np.uint8)
+    return _find(stretched, line_max=_LINE_MAX_BRIGHT)
+
+
+_LINE_MAX_BRIGHT = 160          # the gray line under over-exposure (85 x 1.6 = 136)
+
+
+def _find(frame: Optional[np.ndarray], line_max: int = _LINE_MAX) -> Optional[QuestDialog]:
     if frame is None or frame.ndim != 3 or frame.shape[0] < 200 or frame.shape[1] < 300:
         return None
     h, w = frame.shape[:2]
@@ -195,7 +239,7 @@ def find(frame: Optional[np.ndarray]) -> Optional[QuestDialog]:
     bgr = frame[:, :, :3].astype(np.int16)
     gray = bgr.mean(axis=2)
     spread = bgr.max(axis=2) - bgr.min(axis=2)
-    line = (gray >= _LINE_MIN) & (gray <= _LINE_MAX) & (spread <= _LINE_GRAY_SPREAD)
+    line = (gray >= _LINE_MIN) & (gray <= line_max) & (spread <= _LINE_GRAY_SPREAD)
     board = _board(gray, line, top, bottom)
     if board is None:
         return None

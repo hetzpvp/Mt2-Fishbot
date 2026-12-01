@@ -50,15 +50,26 @@ def _key(point: Point, what: str = "dialog", owner=None) -> tuple:
     return owner, what, int(point[0]), int(point[1])
 
 
-def confirm(point: Point, what: str = "dialog", owner=None) -> None:
+def confirm(point: Point, what: str = "dialog", owner=None, as_what: Optional[str] = None) -> Optional[float]:
     """The last patch seen "up" at ``point`` (watched as ``what``) really
     was the dialog (the action it asked for happened): remember its look
-    for later waits."""
+    for later waits, under ``as_what`` when given (several waits that see
+    the same dialog). Returns how far it is from the look known before
+    (None when there was none or nothing was seen)."""
     if point is None:
-        return
-    patch = _last_up.get(_key(point, what, owner))
-    if patch is not None:
-        _learned[_key(point, what, owner)] = patch
+        return None
+    patch = _last_up.pop(_key(point, what, owner), None)
+    if patch is None:
+        return None
+    key = _key(point, as_what or what, owner)
+    before = _learned.get(key)
+    _learned[key] = patch
+    return difference(patch, before)
+
+
+def learned(point: Point, what: str = "dialog", owner=None) -> bool:
+    """Is the dialog's look at ``point`` known?"""
+    return point is not None and _key(point, what, owner) in _learned
 
 
 def forget() -> None:

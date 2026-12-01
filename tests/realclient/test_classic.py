@@ -23,6 +23,9 @@ def bait(vnum, keys):
 
 SCENARIO = {
     "restart_on_crash": 0,
+    # the client keeps the area map closed itself: it reopens it after login,
+    # also after _close_maps (run 20261201_101145: over admin3's bubble)
+    "defaults": {"ui": {"area_map": "closed"}},
     "clients": [
         {"account": "admin", "position": spot(0)},
         {"account": "admin2", "position": spot(1), "ui": {"inventory_page": 2}},

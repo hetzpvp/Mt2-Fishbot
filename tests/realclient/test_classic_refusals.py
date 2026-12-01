@@ -3,7 +3,9 @@ tests: the bot must notice, stop with a reason that tells the player what
 to fix, and spend nothing on bites it never had.
 
 - admin   the area map stays open over the character: the bite bubble is
-          hidden behind it -> "no bite" stop whose hint names the map
+          (mostly) hidden behind it -> "no bite" stop whose hint names the
+          map, or, where part of the bubble still shows beside the map (seen
+          appearing since 2026-11-30), real catches, one worm each
 - admin2  no fishing rod equipped: nothing ever bites -> "no bite", no bait
           spent, and no "catch" claimed (the bubbles of the characters next
           to it must not count)
@@ -48,9 +50,17 @@ def outcome(rigs):
 def test_area_map_over_the_character_ends_with_a_hint_about_it(outcome):
     bot = outcome.bot("admin")
     assert _maps.get("admin_open"), "the area map was not open: nothing tested"
+    used = 800 - outcome.total("admin", WORM)
+    if bot.games:
+        # the half of the bubble left of the map was seen: every catch real
+        timeouts = sum(1 for _, s in bot.statuses if "Classic fish detection timeout" in s)
+        assert bot.games <= used <= bot.games + timeouts + 1, \
+            f"{used} bait for {bot.games} catches" + outcome.where("admin")
+        assert bot.stop_reason in (None, "manual", "no_bite"), f"{bot.stop_reason}: {bot.stop_message}" \
+            + outcome.where("admin")
+        return
     assert bot.stop_reason == "no_bite", f"{bot.stop_reason}: {bot.stop_message}" + outcome.where("admin")
     assert "area map" in (bot.stop_message or ""), outcome.where("admin")
-    assert bot.games == 0, f"{bot.games} catches claimed" + outcome.where("admin")
 
 
 def test_no_rod_claims_no_catch(outcome):

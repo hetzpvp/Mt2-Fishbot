@@ -88,7 +88,7 @@ def game_key(name: str):
 from window_manager import WindowManager, GameRegion
 from fish_detector import FishDetector, DetectionProfile, WindowLearner, abs_diff_max
 from fish_detector import RING_RED, RING_WHITE, ring_color
-from bite_bubble import find_bite_bubble
+from bite_bubble import AppearWatch, StillShape, find_bite_bubble
 from humanize import Humanizer
 from input_backend import create_keyboard_controller, create_mouse_backend
 import screen_capture
@@ -536,7 +536,10 @@ class FishingBot:
         self._inventory_width = inventory_layout.FALLBACK_WIDTH
         self._inventory_y_offset = inventory_layout.FALLBACK_TOP
         self._inv_rect = None             # window-relative rect of the strip (x, y, w, h)
-        self._inv_rect_source = None      # "tabs" or "fixed"
+        self._inv_rect_source = None      # "grid" (found in the picture), "tabs" or "fixed"
+        # Finds the item grid next to the page tabs in the picture, whatever
+        # the button layout (inventory_layout.GridLocator)
+        self._grid_locator = inventory_layout.GridLocator()
 
         # Waiting for a clicked page tab to become the active one
         self._tab_check_seen = False      # the active tab was recognized at least once
@@ -1142,8 +1145,13 @@ class FishingBot:
         positions mean nothing any more and are dropped; the next look at
         the page reads them again."""
         _, _, win_width, win_height = self.window_manager.get_window_rect()
-        rect, source = inventory_layout.strip_rect(
-            self.config, win_width, win_height, self._inventory_width, self._inventory_y_offset)
+        locator = self._grid_locator
+        known = (locator.grid, locator.last_detail)
+        rect, source = locator.strip(self.config, win_width, win_height, self._grab,
+                                     self._inventory_width, self._inventory_y_offset,
+                                     slot_finder=self._scan_empty_slots)
+        if (locator.grid, locator.last_detail) != known:
+            diag.log("ANALYSIS", f"inventory grid search: {locator.last_detail}", tag=self.diag_tag)
         if rect != self._inv_rect:
             if self._inv_rect is None:
                 diag.log("STATE", f"inventory strip rect={rect} (from {source}) in a {win_width}x{win_height} "
@@ -1163,6 +1171,23 @@ class FishingBot:
         to (the one last captured)."""
         rect = self._inv_rect or self._inventory_rect()
         return rect[0], rect[1]
+
+    def _ui_scale(self) -> float:
+        """How much larger than 1:1 the game draws its interface: 1.25 at a
+        125 % display scale when the game does not handle it (Windows then
+        enlarges the whole window), read from the slot pitch of the grid
+        found in the picture. 1.0 when no grid was found."""
+        grid = self._grid_locator.grid
+        if grid is None or abs(grid.scale - 1.0) < 0.01:
+            return 1.0
+        return grid.scale
+
+    def _inv_to_screen(self, inv_x: float, inv_y: float, win_left: int, win_top: int) -> Tuple[int, int]:
+        """Screen point of a position in the inventory strip (as captured by
+        capture_inventory_area, i.e. at 1:1)."""
+        strip_x, strip_y = self._inventory_origin()
+        scale = self._ui_scale()
+        return (int(round(win_left + strip_x + inv_x * scale)), int(round(win_top + strip_y + inv_y * scale)))
 
     # The game redraws the stack counts small within a frame or two of the
     # Ctrl release (seen < 70 ms in diag 20261121_114409); a margin on top.
@@ -1191,6 +1216,14 @@ class FishingBot:
                 self._diag_capture("inventory strip", rel, frame)
             self._note_frame(frame)
             if frame is not None:
+                scale = self._ui_scale()
+                if scale != 1.0:
+                    # A game drawn larger by the display scaling: back to the
+                    # size every picture and distance here is made for.
+                    # Positions in it are converted with _inv_to_screen.
+                    h, w = frame.shape[:2]
+                    frame = cv2.resize(frame, (max(1, int(round(w / scale))), max(1, int(round(h / scale)))),
+                                       interpolation=cv2.INTER_AREA)
                 return frame
         else:
             self._note_frame(None)
@@ -2660,9 +2693,7 @@ class FishingBot:
                 if self._postpone_if_bitten(filename, inv_x, inv_y, action):
                     return True
                 win_left, win_top, win_width, win_height = self.window_manager.get_window_rect()
-                strip_x, strip_y = self._inventory_origin()
-                screen_x = win_left + strip_x + inv_x
-                screen_y = win_top + strip_y + inv_y
+                screen_x, screen_y = self._inv_to_screen(inv_x, inv_y, win_left, win_top)
                 win_cx = win_left + win_width // 2
                 win_cy = win_top + win_height // 2
 
@@ -2759,12 +2790,11 @@ class FishingBot:
                 if filename and self._postpone_if_bitten(filename, inv_x, inv_y, "open"):
                     return True
                 win_left, win_top, win_width, win_height = self.window_manager.get_window_rect()
-                strip_x, strip_y = self._inventory_origin()
                 self._log(f"{label}Opening: {fish_name}")
                 # The slot before the click: a stack that shrank by one was
                 # opened although its slot still holds an item.
                 before = self._slot_patch(self.capture_inventory_area(), inv_x, inv_y)
-                self._ui_click(win_left + strip_x + inv_x, win_top + strip_y + inv_y, button='right')
+                self._ui_click(*self._inv_to_screen(inv_x, inv_y, win_left, win_top), button='right')
                 # Off the slot, so a tooltip does not hide what is in it
                 self.human.move_to(win_left + win_width // 2, win_top + win_height // 2)
             # Until the game has answered: read too early, a slow open looked
@@ -2910,8 +2940,9 @@ class FishingBot:
         # tell whether it is on the cursor. An empty slot with the cursor
         # resting on it can: it changes only when an item is drawn there.
         probe = self._held_probe_slot(inv_x, inv_y)
-        probe_screen = ((slot_screen[0] + probe[0] - inv_x, slot_screen[1] + probe[1] - inv_y)
-                        if probe else None)
+        scale = self._ui_scale()
+        probe_screen = ((int(round(slot_screen[0] + (probe[0] - inv_x) * scale)),
+                         int(round(slot_screen[1] + (probe[1] - inv_y) * scale))) if probe else None)
 
         def probe_patch():
             self.human.move_to(*probe_screen)
@@ -3303,6 +3334,12 @@ class FishingBot:
         if self.region:
             self._circle_center = self.detector.circle_center_for(self.region.width, self.region.height)
             radius = self.detector.circle_radius_for(self.region.width, self.region.height)
+            if not self.detector.profile.learned:
+                # The stock circle is 67 px on a 1:1 game; a game enlarged by
+                # the display scaling draws it larger (a learned circle was
+                # measured on the picture itself)
+                radius = min(int(round(radius * self._ui_scale())),
+                             int(min(self.region.width, self.region.height) * 0.42))
             self._circle_radius_sq = radius * radius
         else:
             self._circle_center = None
@@ -3557,7 +3594,7 @@ class FishingBot:
                 return True               # not the official look: the circle decides
             dx, dy = fish_pos[0] - cx, fish_pos[1] - cy
             last, self._ring_white_deep_last = self._ring_white_deep_last, None
-            if (dx * dx + dy * dy) >= (radius - self._RING_DEEP) ** 2:
+            if (dx * dx + dy * dy) >= (radius - self._RING_DEEP * self._ui_scale()) ** 2:
                 lp.count("ring_wait_red")
                 return False
             if last is not None:
@@ -4038,9 +4075,8 @@ class FishingBot:
                             self._was_paused = True
                         return None
                     win_left, win_top, win_width, win_height = self.window_manager.get_window_rect()
-                    strip_x, strip_y = self._inventory_origin()
                     before = self._slot_patch(self.capture_inventory_area(), inv_x, inv_y)
-                    self._ui_click(win_left + strip_x + inv_x, win_top + strip_y + inv_y, button='right')
+                    self._ui_click(*self._inv_to_screen(inv_x, inv_y, win_left, win_top), button='right')
                     self.human.move_to(win_left + win_width // 2, win_top + win_height // 2)
                 self._wait_slot_answer(before, inv_x, inv_y)
                 gone = not self._is_item_at_position(self.capture_inventory_area(), inv_x, inv_y)
@@ -5189,6 +5225,8 @@ class FishingBot:
             diag.log("DECISION", f"inventory visible {when}: {visible} ({detail})", tag=self.diag_tag)
             if visible:
                 return True
+            # the grid may not be where it was found: look for it again
+            self._grid_locator.forget()
             if attempt == 0 and not self._sleep_interruptible(0.4):
                 return False   # a tooltip or a passing window: look once more
         if diag.ENABLED:
@@ -5721,6 +5759,10 @@ class FishingBot:
         perf_counter = time.perf_counter
 
         frame = None
+        # A bubble that appears, also half hidden behind the name tags (camera
+        # far away) or on snow (bite_bubble.AppearWatch); fresh for every cast
+        appear_watch = AppearWatch()
+        still_shape = StillShape()     # a small (far) bubble must stand still: snowflakes move
         with diag.loop("wait for classic fish", tag=self.diag_tag, timeout=timeout,
                        columns=("best", "scale", "scales", "accept", "bubble"), last_scale=last_scale) as lp:
             while self.running and perf_counter() - start_time < timeout:
@@ -5755,7 +5797,7 @@ class FishingBot:
                     # it does not depend on how a server draws the icon: see
                     # bite_bubble.py). The pictures below stay for captures
                     # without colour and blurred ones.
-                    bubble = find_bite_bubble(frame, win_w, win_h, crop_left)
+                    bubble = still_shape.feed(find_bite_bubble(frame, win_w, win_h, crop_left), seen_at)
                     if bubble is not None:
                         lp.count("bubble_shape")
                         lp.frame(best=1.0, scale=None, scales=0, accept=ACCEPT_THRESHOLD,
@@ -5767,6 +5809,21 @@ class FishingBot:
                                              f"white cut {bubble['cut']} at ({bubble['x']},{bubble['y']})): waiting "
                                              f"classic_fishing_delay {self.config.get('classic_fishing_delay', 3.0)}s "
                                              f"before reeling in", tag=self.diag_tag)
+                        return self._classic_bite_seen(seen_at, start_time, None, 1.0)
+
+                    appeared = appear_watch.feed(frame, win_w, win_h, crop_left, now=seen_at)
+                    if appeared is not None:
+                        lp.count("bubble_appeared")
+                        lp.frame(best=1.0, scale=None, scales=0, accept=ACCEPT_THRESHOLD,
+                                 bubble=f"appeared {appeared['size']}/{appeared['fill']}/{appeared['fish']}")
+                        lp.set("result", f"bubble appeared: {appeared}")
+                        diag.first("classic_fish_appeared", frame, tag=self.diag_tag, note=f"bubble appeared {appeared}")
+                        diag.log("DECISION", f"classic fish found (a bubble appeared: {appeared['w']}x{appeared['h']} px "
+                                             f"of new white at ({appeared['x']},{appeared['y']}), size {appeared['size']} "
+                                             f"of the window height, {appeared['fish']} changed cyan pixels, still for "
+                                             f"{appeared['still']}s): waiting classic_fishing_delay "
+                                             f"{self.config.get('classic_fishing_delay', 3.0)}s before reeling in",
+                                 tag=self.diag_tag)
                         return self._classic_bite_seen(seen_at, start_time, None, 1.0)
 
                     frame_gray = cvtColor(frame, BGR2GRAY)

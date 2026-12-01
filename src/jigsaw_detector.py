@@ -163,6 +163,16 @@ class JigsawDetector:
         # cursor sprite occludes part of the piece; use a separate, more permissive threshold.
         self.piece_threshold = float(self.config.get("jigsaw_piece_detection_threshold", 0.60))
         self._template_cache: Dict[str, Optional[np.ndarray]] = {}
+        # How much larger than 1:1 the game draws its interface (a game
+        # enlarged by the display scaling); set by the bot from the slot
+        # pitch of the inventory grid. The window's pictures and offsets
+        # follow it.
+        self.ui_scale = 1.0
+        self._scaled: Dict[tuple, object] = {}
+        # Tone curve from this capture's gray levels back to the game's
+        # (a LUT), measured on the puzzle window's frame against its
+        # template; None: as captured. See _calibrate_levels.
+        self.levels: Optional[np.ndarray] = None
         self._piece_color_refs: Dict[str, Tuple[np.ndarray, Optional[int]]] = {}
         self._piece_color_models: Dict[str, PieceColorModel] = {}
 
@@ -270,7 +280,20 @@ class JigsawDetector:
         return bool(self.config.get("jigsaw_grid_auto", True)) and self._puzzle_template() is not None
 
     def _puzzle_template(self) -> Optional[Tuple[np.ndarray, np.ndarray]]:
-        """(gray template, mask) of the puzzle frame, or None."""
+        """(gray template, mask) of the puzzle frame at the UI scale, or None."""
+        tpl = self._puzzle_template_1x()
+        scale = self.ui_scale
+        if tpl is None or abs(scale - 1.0) < 0.01:
+            return tpl
+        key = ("puzzle", round(scale, 3))
+        if key not in self._scaled:
+            gray, mask = tpl
+            size = (int(round(gray.shape[1] * scale)), int(round(gray.shape[0] * scale)))
+            self._scaled[key] = (cv2.resize(gray, size, interpolation=cv2.INTER_LINEAR),
+                                 cv2.resize(mask, size, interpolation=cv2.INTER_NEAREST))
+        return self._scaled[key]
+
+    def _puzzle_template_1x(self) -> Optional[Tuple[np.ndarray, np.ndarray]]:
         if not self._puzzle_tpl_loaded:
             self._puzzle_tpl_loaded = True
             path = self._find_asset(self.PUZZLE_TEMPLATE)
@@ -283,10 +306,68 @@ class JigsawDetector:
                 self._puzzle_tpl = (cv2.cvtColor(img[:, :, :3], cv2.COLOR_BGR2GRAY), mask)
         return self._puzzle_tpl
 
+    # Gray levels of the puzzle frame compared at these percentiles. A curve
+    # that moves no level more than _LEVELS_MIN_SHIFT is no change.
+    _LEVEL_PERCENTILES = (2, 10, 25, 50, 75, 90, 98)
+    _LEVELS_MIN_SHIFT = 3
+
+    def _calibrate_levels(self, patch: np.ndarray, template: np.ndarray, mask: np.ndarray) -> None:
+        """The thresholds that tell an empty cell or crate slot from a full
+        one were measured on plain captures. A capture can come out brighter,
+        darker or washed out (gamma, Windows HDR, a capture method): 2.0.6
+        read every empty cell as filled at gamma 0.6 or +40 brightness. The
+        puzzle window's frame, which pieces never cover, is known exactly
+        (the template): comparing its gray levels here with the template's
+        gives the capture's tone curve, and its inverse brings the board
+        back to the levels the thresholds are for."""
+        if patch is None or patch.shape != template.shape:
+            return
+        on = mask > 0
+        if int(on.sum()) < 200:
+            return
+        qs = self._LEVEL_PERCENTILES
+        got = np.percentile(patch[on], qs)
+        want = np.percentile(template[on], qs)
+        # strictly increasing pairs only
+        xs, ys = [], []
+        for g, w in zip(got, want):
+            if not xs or (g > xs[-1] + 1 and w >= ys[-1]):
+                xs.append(float(g))
+                ys.append(float(w))
+        if len(xs) < 3:
+            return
+        # Only a capture whose dark levels came out lifted misreads: an empty
+        # cell's dark well then passes for a piece. A darker capture reads
+        # right as it is (and lifting it would only amplify its noise).
+        if float(np.max(got[1:3] - want[1:3])) < self._LEVELS_MIN_SHIFT:
+            self.levels = None
+            return
+        # beyond the measured levels: on with the slope of the nearest stretch
+        lo = (ys[1] - ys[0]) / (xs[1] - xs[0])
+        hi = (ys[-1] - ys[-2]) / (xs[-1] - xs[-2])
+        xs = [0.0] + xs + [255.0]
+        ys = [ys[0] - lo * xs[1]] + ys + [ys[-1] + hi * (255.0 - xs[-2])]
+        lut = np.clip(np.interp(np.arange(256), xs, ys), 0, 255)
+        if float(np.abs(lut - np.arange(256)).max()) < self._LEVELS_MIN_SHIFT:
+            self.levels = None
+            return
+        if self.levels is None:
+            diag.log("ANALYSIS", f"capture levels differ from the game's: puzzle frame percentiles {np.round(got).tolist()} "
+                                 f"vs template {np.round(want).tolist()}: the board is read through the inverse curve")
+        self.levels = lut.astype(np.uint8)
+
+    def _leveled(self, image: np.ndarray) -> np.ndarray:
+        """``image`` through the inverse tone curve (as captured without one)."""
+        if self.levels is None or image is None or image.size == 0:
+            return image
+        return cv2.LUT(np.ascontiguousarray(image), self.levels)
+
     def _puzzle_location(self, corner: Point, score: float, second: float = -1.0) -> PuzzleLocation:
         x, y = corner
-        gx, gy, gw, gh = self.PUZZLE_GRID_IN_TEMPLATE
-        slots = {k: (x + dx, y + dy) for k, (dx, dy) in self.PUZZLE_SLOTS_IN_TEMPLATE.items()}
+        k = self.ui_scale
+        gx, gy, gw, gh = (int(round(v * k)) for v in self.PUZZLE_GRID_IN_TEMPLATE)
+        slots = {name: (x + int(round(dx * k)), y + int(round(dy * k)))
+                 for name, (dx, dy) in self.PUZZLE_SLOTS_IN_TEMPLATE.items()}
         return PuzzleLocation((x, y), (x + gx, y + gy, gw, gh), slots, score, second)
 
     @staticmethod
@@ -310,7 +391,7 @@ class JigsawDetector:
             return None
         result = self._match(cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY), template, mask)
         _, best, _, (bx, by) = cv2.minMaxLoc(result)
-        ex = self._PUZZLE_EXCLUDE_PX
+        ex = int(round(self._PUZZLE_EXCLUDE_PX * max(1.0, self.ui_scale)))
         result[max(0, by - ex):by + ex + 1, max(0, bx - ex):bx + ex + 1] = -1.0
         second = float(result.max()) if result.size else -1.0
         corner = (bx + origin[0], by + origin[1])
@@ -320,6 +401,8 @@ class JigsawDetector:
                              f"{'FOUND' if found else 'not found'}")
         if not found:
             return None
+        th2, tw2 = template.shape
+        self._calibrate_levels(cv2.cvtColor(frame[by:by + th2, bx:bx + tw2], cv2.COLOR_BGR2GRAY), template, mask)
         return self._puzzle_location(corner, float(best), second)
 
     def _puzzle_near(self, frame: np.ndarray, origin: Point, corner: Point) -> Optional[PuzzleLocation]:
@@ -329,7 +412,7 @@ class JigsawDetector:
             return None
         template, mask = tpl
         th, tw = template.shape
-        r = self._PUZZLE_TRACK_PX
+        r = int(round(self._PUZZLE_TRACK_PX * max(1.0, self.ui_scale)))
         x0, y0 = corner[0] - origin[0] - r, corner[1] - origin[1] - r
         x1, y1 = x0 + tw + 2 * r, y0 + th + 2 * r
         fx0, fy0 = max(0, x0), max(0, y0)
@@ -341,6 +424,7 @@ class JigsawDetector:
         if best < self._PUZZLE_TRACK_SCORE:
             diag.log("ANALYSIS", f"puzzle window not at {corner} any more (score {best:.3f})")
             return None
+        self._calibrate_levels(gray[by:by + th, bx:bx + tw], template, mask)
         return self._puzzle_location((fx0 + bx + origin[0], fy0 + by + origin[1]), float(best))
 
     def _find_puzzle(self, frame: np.ndarray, origin: Point,
@@ -469,7 +553,7 @@ class JigsawDetector:
         x, y, w, h = bounds
         cell_w = w / self.COLS
         cell_h = h / self.ROWS
-        grid_roi = frame[local[1]:local[1] + h, local[0]:local[0] + w]
+        grid_roi = self._leveled(frame[local[1]:local[1] + h, local[0]:local[0] + w])
         if grid_roi.size == 0:
             return JigsawGridResult(False, None, [], 0, 0.0)
 
@@ -671,6 +755,7 @@ class JigsawDetector:
             return JigsawPieceResult(None, 0, "unknown", 0.0, None)
 
         roi, _ = self._cursor_color_roi(frame, cursor_pos)
+        roi = self._leveled(roi)
         piece_pixels = self._piece_pixel_mask(roi)
         if piece_pixels is None or int(np.count_nonzero(piece_pixels)) == 0:
             diag.trace("ANALYSIS", f"cursor piece: no piece-colored pixels in roi {diag.array_summary(roi)} "
@@ -689,6 +774,20 @@ class JigsawDetector:
             return JigsawPieceResult(None, 0, "unknown", 0.0, None, colored)
 
         scored = self._score_cursor_piece_colors(roi, piece_pixels)
+        if not self._confident(scored) and self.levels is not None and self._pale_sample(roi, piece_pixels):
+            # A washed-out capture (Windows HDR read back as SDR; seen on the
+            # puzzle frame's levels, self.levels): the hue is the piece's,
+            # saturation and brightness are not. Brought back to the pieces'
+            # own level, the same scoring decides once more, and its answer
+            # must have the sample's hue. Never on a normal capture: there an
+            # unsure sample is a mixed one (cursor, dialog, board round the
+            # piece), and leveling it named a yellow piece orange on the test
+            # rig (2026-11-30): placement refused, paused.
+            again = self._score_cursor_piece_colors(self._level_piece_colors(roi, piece_pixels), piece_pixels)
+            if self._confident(again) and self._hue_agrees(roi, piece_pixels, again[0][0]):
+                diag.trace("ANALYSIS", f"cursor piece recognized after its colors were brought to the pieces' "
+                                       f"saturation and brightness: {again[0][0]} {again[0][1]:.3f}")
+                scored = again
         if not scored:
             diag.trace("ANALYSIS", f"cursor piece: {colored} colored pixels but too few "
                                    f"confident ones (jigsaw_piece_min_pixels) around {cursor_pos}")
@@ -708,6 +807,58 @@ class JigsawDetector:
 
         # The actual bitmask is resolved by JigsawBot from the shared registry.
         return JigsawPieceResult(best_id, 0, "cursor", confidence, best_index, colored)
+
+    # The pieces' colors (reference HSV of the piece pictures): saturation and
+    # value about 185-240. A washed-out capture leaves them at 120-150.
+    _PIECE_LEVEL = 205.0
+    _PIECE_SAT_GAIN = (0.75, 1.8)
+    _PIECE_VAL_GAIN = (0.7, 1.5)
+
+    def _confident(self, scored) -> bool:
+        if not scored:
+            return False
+        threshold = float(self.config.get("jigsaw_piece_color_confidence_threshold", self.piece_threshold))
+        min_margin = float(self.config.get("jigsaw_piece_score_margin_min", 0.06))
+        second = scored[1][1] if len(scored) > 1 else 0.0
+        return scored[0][0] is not None and scored[0][1] >= threshold and scored[0][1] - second >= min_margin
+
+    _PALE_SAT = 150            # median saturation of a pale (washed-out) piece sample; real pieces 158-252
+    _HUE_AGREE = 8             # the answer's hue within this of the sample's
+
+    def _sample_hsv(self, roi: np.ndarray, mask: np.ndarray) -> Optional[np.ndarray]:
+        bgr = roi[:, :, :3] if roi.ndim == 3 and roi.shape[2] == 4 else roi
+        on = mask.astype(bool)
+        if bgr.ndim != 3 or not on.any():
+            return None
+        return cv2.cvtColor(np.ascontiguousarray(bgr), cv2.COLOR_BGR2HSV)[on]
+
+    def _pale_sample(self, roi: np.ndarray, mask: np.ndarray) -> bool:
+        px = self._sample_hsv(roi, mask)
+        return px is not None and float(np.median(px[:, 1])) < self._PALE_SAT
+
+    def _hue_agrees(self, roi: np.ndarray, mask: np.ndarray, piece_id: str) -> bool:
+        px = self._sample_hsv(roi, mask)
+        model = self._piece_color_models.get(piece_id)
+        if px is None or model is None:
+            return False
+        rad = px[:, 0].astype(np.float32) * (2.0 * np.pi / 180.0)
+        hue = (np.arctan2(np.sin(rad).mean(), np.cos(rad).mean()) * (180.0 / (2.0 * np.pi))) % 180.0
+        d = abs(float(hue) - float(model.ref_hsv[0]))
+        return min(d, 180.0 - d) <= self._HUE_AGREE
+
+    def _level_piece_colors(self, roi: np.ndarray, mask: np.ndarray) -> np.ndarray:
+        """``roi`` with the saturation and brightness of its piece-colored
+        pixels scaled so their median sits at the pieces' level (hue kept)."""
+        hsv = cv2.cvtColor(roi[:, :, :3] if roi.ndim == 3 and roi.shape[2] == 4 else roi, cv2.COLOR_BGR2HSV)
+        hsv = hsv.astype(np.float32)
+        on = mask.astype(bool)
+        if not on.any():
+            return roi
+        ks = float(np.clip(self._PIECE_LEVEL / max(1.0, float(np.median(hsv[..., 1][on]))), *self._PIECE_SAT_GAIN))
+        kv = float(np.clip(self._PIECE_LEVEL / max(1.0, float(np.median(hsv[..., 2][on]))), *self._PIECE_VAL_GAIN))
+        hsv[..., 1] *= ks
+        hsv[..., 2] *= kv
+        return cv2.cvtColor(np.clip(hsv, 0, 255).astype(np.uint8), cv2.COLOR_HSV2BGR)
 
     def _cell_is_filled(self, frame: np.ndarray, gx: int, gy: int, cell_w: float, cell_h: float, col: int, row: int) -> bool:
         """One cell of a grid whose corner is (gx, gy) in ``frame``, judged by
@@ -877,8 +1028,11 @@ class JigsawDetector:
         frame_h, frame_w = frame.shape[:2]
         y1, y2 = max(0, cy - half_h), min(frame_h, cy + half_h)
         x1, x2 = max(0, cx - half_w), min(frame_w, cx + half_w)
-        color_crop = frame[y1:y2, x1:x2]
-        crop = gray[y1:y2, x1:x2] if gray is not None else cv2.cvtColor(color_crop, cv2.COLOR_BGR2GRAY)
+        color_crop = self._leveled(frame[y1:y2, x1:x2])
+        if self.levels is not None or gray is None:
+            crop = cv2.cvtColor(color_crop, cv2.COLOR_BGR2GRAY)
+        else:
+            crop = gray[y1:y2, x1:x2]
         if crop.size == 0:
             return True, 0.0    # not reached for off-frame centers: detect_crate_slots skips them
         mean = float(np.mean(crop))
@@ -908,6 +1062,17 @@ class JigsawDetector:
         return empty, (1.0 - available_score if empty else max(0.50, available_score))
 
     def _load_optional_template(self, key: str) -> Optional[np.ndarray]:
+        img = self._load_optional_template_1x(key)
+        scale = self.ui_scale
+        if img is None or abs(scale - 1.0) < 0.01:
+            return img
+        skey = (key, round(scale, 3))
+        if skey not in self._scaled:
+            self._scaled[skey] = cv2.resize(img, (int(round(img.shape[1] * scale)), int(round(img.shape[0] * scale))),
+                                            interpolation=cv2.INTER_LINEAR)
+        return self._scaled[skey]
+
+    def _load_optional_template_1x(self, key: str) -> Optional[np.ndarray]:
         if key in self._template_cache:
             return self._template_cache[key]
         if key not in self.OPTIONAL_TEMPLATES:

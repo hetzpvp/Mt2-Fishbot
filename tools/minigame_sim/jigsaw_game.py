@@ -20,7 +20,9 @@ As on a real client, a left click beside the board with a piece held asks
 some right after a focus switch: no "Open this box?" came). ``confirm_flicker``
 is the world behind the Confirm button moving: every ``flicker_period``
 seconds its gray goes up by that much and back (a real character's idle
-animation there changed the watched patch by up to 15). ``world_clicks``
+animation there changed the watched patch by up to 15). ``stray_color``
+draws a small patch of no piece's color under an empty cursor.
+``lose_result_clicks`` drops that many clicks on the result dialog's OK. ``world_clicks``
 counts left clicks that hit nothing but the world (on a real client the
 character walks there).
 
@@ -92,7 +94,8 @@ class JigsawGame:
                  gives_pieces=True, top=0, lose_confirms=0.0, lose_slot_clicks=0, shows_result=True,
                  dialog_shade=190, full_pages=(), discard_delay=0.0, place_dialog=False,
                  result_button=(W // 2, int(H * 0.63)), result_delay=0.05, puzzle_at=None,
-                 lose_crate_clicks=0.0, confirm_flicker=0, flicker_period=0.12):
+                 lose_crate_clicks=0.0, confirm_flicker=0, flicker_period=0.12, stray_color=False,
+                 lose_result_clicks=0):
         self.left, self.top = left, top
         self.puzzle_at = puzzle_at
         if puzzle_at is None:
@@ -117,6 +120,9 @@ class JigsawGame:
         self.cursor = (10, 10)
         self.held = None
         self.held_at = 0.0
+        self.stray_color = stray_color
+        self.lose_result_clicks = lose_result_clicks
+        self.lost_result_clicks = 0
         # A confirmed discard takes the piece off the cursor only when the
         # server answers, this many seconds later (a real client: > 150 ms).
         self.discard_delay = discard_delay
@@ -233,6 +239,9 @@ class JigsawGame:
                     self.early_confirms += 1
                 return
             if self.dialog == "result":
+                if self._near(x, y, self.result_button, 28, 8) and self.lost_result_clicks < self.lose_result_clicks:
+                    self.lost_result_clicks += 1      # the game did not take this OK click
+                    return
                 if self._near(x, y, self.result_button, 28, 8):
                     self.result_answered_after.append(time.perf_counter() - self.dialog_at)
                     self.dialog = None
@@ -432,6 +441,11 @@ class JigsawGame:
         if self._holding() and self.dialog != "place":
             # A real client stops drawing the piece while it asks where to place it
             self._paste(frame, self.piece_img[self.held], self.cursor)
+        elif self.stray_color:
+            # Something colored under an empty cursor, of no piece's color
+            # (a real dialog's red marks or a character there: 88 such pixels)
+            x, y = self.cursor
+            cv2.rectangle(frame, (x - 3, y - 7), (x + 3, y + 7), (200, 145, 160), -1)
         return frame
 
     def grab(self, x, y, w, h):

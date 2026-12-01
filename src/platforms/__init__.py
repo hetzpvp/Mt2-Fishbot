@@ -30,6 +30,10 @@ window id on Linux):
                                             None when it misses the window.
                                             Win32 has none: PrintWindow can
                                             only render the whole window
+    display_color(handle) -> dict or None   OPTIONAL (win32 only): Windows HDR
+                                            on the window's monitor and its SDR
+                                            white level (screen_capture.py
+                                            reads the window render under HDR)
     screen_capture_reliable() -> bool       whether a desktop copy (mss) shows
                                             the game; False under XWayland
     available() -> bool                     the OS API can be reached

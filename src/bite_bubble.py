@@ -51,11 +51,16 @@ import numpy as np
 WHITE_CUTS = (225, 190, 150, 115, 85)
 # A white pixel is gray: max - min channel at most this.
 MAX_WHITE_SATURATION = 50
-# Bubble size, as a share of the window height (seen: 0.043-0.05 on two
-# servers and resolutions; 0.0465 the smallest in the sweep on windows of
-# 600 px and more). Snowflakes on the name tag line are 0.025-0.038.
-MIN_SIZE = 0.04
-MAX_SIZE = 0.10
+# Bubble size, as a share of the window height. The bubble is drawn in the
+# world, so it shrinks as the camera moves away (measured on the test rig,
+# 2026-11-30): 0.053 at the login distance, 0.038 / 0.033 at 1.25x / 1.5x
+# the distance, 0.028-0.032 with the camera wheeled out to the game's limit,
+# 0.10 at half the distance. Snowflakes on the name tag line (0.025-0.038)
+# fail the cyan and contrast checks: 0 false bites in 2,828 real frames
+# without a bubble (rig recordings at every distance, with falling snow) and
+# in every fixture at 0.026.
+MIN_SIZE = 0.026
+MAX_SIZE = 0.16
 # Width / height of the blob (the bubble's tail makes it a little taller).
 MIN_ASPECT = 0.7
 MAX_ASPECT = 1.4
@@ -81,6 +86,7 @@ RING_WIDTH = 0.25
 MIN_ENCLOSED_CYAN = 0.6
 
 _CLOSE = np.ones((3, 3), np.uint8)
+_JOIN = np.ones((7, 3), np.uint8)    # rows x cols: joins parts above and below a text line
 
 
 def find_bite_bubble(frame_bgr: np.ndarray, win_w: float, win_h: float,
@@ -174,3 +180,166 @@ def _contrast(mn, white, comp, hull, x, y, w, h) -> float:
     if ring.size == 0 or blob.size == 0:
         return 0.0
     return float(np.median(blob)) / max(float(np.percentile(ring, 90)), 1.0)
+
+
+# --------------------------------------------------------------- appearance
+#
+# The bubble is drawn in the world, at a height above the character, while
+# the name tags under it are drawn a fixed number of pixels above the head:
+# the farther the camera, the smaller the bubble and the lower it sits, until
+# the name tag lines cover its lower half (measured on the test rig: 29 px
+# at the login distance on 800x600, 19 px with the camera wheeled out to the
+# game's limit, behind "[GM-TEAM]"). On snow, the gaps between the letters
+# are as bright as the bubble and merge with it. Half a bubble under a text
+# line fails the shape checks above, so a second cue that a cover does not
+# spoil: the bubble APPEARS. Name tags, snow, water and the character stay
+# as they were a moment ago; the visible part of the bubble turns from
+# whatever was there into bright white with the cyan fish in it.
+
+APPEAR_GAIN = 45          # min-channel brighter than the brightest it was lately ...
+# ... or, where that was already light (snow on a bright capture), this share
+# of the headroom left up to white, at least APPEAR_GAIN_FLOOR: snow at 212
+# and the bubble at 251 (lighter mid-tones) is 39 brighter, which the fixed 45
+# missed; so did every snow bite of an over-exposed (HDR desktop) copy.
+# Rig recordings 2026-12-01 (snow and water, 4 camera distances, 25 / 12 /
+# 6 fps, 9 capture effects): misses 7 -> 0; false bites unchanged except
+# over-exposed x1.6 (5 -> 7, the name tag line flashing white), which the
+# capture avoids under HDR by reading the window render (screen_capture).
+APPEAR_GAIN_SHARE = 0.6
+APPEAR_GAIN_FLOOR = 18
+APPEAR_WHITE = 170        # ... and at least this white (min channel)
+APPEAR_MIN_SIZE = 0.015   # visible part, share of the window height (19 px bubble at 600: 0.032)
+APPEAR_MAX_SIZE = 0.12
+APPEAR_MIN_AREA = 0.15    # new white pixels / (size^2): a round bubble, half covered by a text line, fills 0.26-0.3, nearly hidden behind one 0.2
+APPEAR_MIN_CYAN = 4       # changed cyan pixels next to the new white (the fish)
+APPEAR_CHANGED = 30       # a cyan pixel counts when it changed this much (water stays water)
+APPEAR_SAMPLE = 0.12      # s between remembered frames
+APPEAR_KEEP = 1.5         # s of frames remembered
+APPEAR_SKIP = 0.2         # the newest this many s are not part of "lately"
+APPEAR_STILL = 0.08       # s it must be seen in the same place: a big snowflake falling
+                          # past the name tags (test rig) moves 6-10 px in that time,
+                          # the bubble stays where it is (the character does not move)
+APPEAR_STILL_PX = 2
+APPEAR_SCENE_CUT = 0.25   # share of the strip changed at once: the camera turned (a player
+                          # during a pause, a teleport): start remembering again
+
+
+# Gain needed per level it was lately (see APPEAR_GAIN_SHARE)
+_APPEAR_NEED = np.clip(np.arange(255, -1, -1) * APPEAR_GAIN_SHARE, APPEAR_GAIN_FLOOR, APPEAR_GAIN).astype(np.uint8)
+
+
+class AppearWatch:
+    """Watches the bite wait's strip for a bubble that just appeared. Feed
+    every polled strip (same size and place each time); returns what was
+    found, or None."""
+
+    def __init__(self):
+        self._samples = []        # (time, min-channel image)
+        self._last_at = float("-inf")
+        self._seen = None         # (first time, x, y, w, h) of the candidate being confirmed
+        self._shape = None
+
+    def reset(self) -> None:
+        self.__init__()
+
+    def feed(self, frame_bgr: np.ndarray, win_w: float, win_h: float, crop_left: float = 0,
+             now: Optional[float] = None) -> Optional[dict]:
+        import time as _time
+        if frame_bgr is None or frame_bgr.ndim != 3 or win_h <= 0:
+            return None
+        now = _time.perf_counter() if now is None else now
+        bgr = np.ascontiguousarray(frame_bgr[..., :3])
+        b, g, r = cv2.split(bgr)
+        mn = cv2.min(cv2.min(b, g), r)
+        if self._shape != mn.shape:
+            self.reset()
+            self._shape = mn.shape
+        old = [s for s in self._samples if now - s[0] >= APPEAR_SKIP]
+        if old and cv2.countNonZero(cv2.compare(cv2.absdiff(mn, old[-1][1]), APPEAR_GAIN, cv2.CMP_GT)) \
+                > mn.size * APPEAR_SCENE_CUT:
+            self.reset()
+            self._shape = mn.shape
+            old = []
+        found = self._look(bgr, mn, old, win_w, win_h, crop_left) if len(old) >= 3 else None
+        if now - self._last_at >= APPEAR_SAMPLE:
+            self._last_at = now
+            self._samples.append((now, mn, bgr))
+            self._samples = [s for s in self._samples if now - s[0] <= APPEAR_KEEP]
+        if found is None:
+            self._seen = None
+            return None
+        cx, cy = found["x"] + found["w"] / 2, found["y"] + found["h"] / 2
+        seen = self._seen
+        if seen is None or abs(seen[1] - cx) > APPEAR_STILL_PX or abs(seen[2] - cy) > APPEAR_STILL_PX:
+            self._seen = (now, cx, cy)
+            return None
+        if now - seen[0] < APPEAR_STILL:
+            return None
+        return dict(found, still=round(now - seen[0], 2))
+
+    def _look(self, bgr, mn, old, win_w, win_h, crop_left) -> Optional[dict]:
+        lately = old[0][1].copy()
+        for _, m, _ in old[1:]:
+            lately = cv2.max(lately, m)
+        mx = cv2.max(cv2.max(bgr[..., 0], bgr[..., 1]), bgr[..., 2])
+        grayish = cv2.subtract(mx, mn) <= MAX_WHITE_SATURATION
+        gain = cv2.subtract(mn, lately)
+        need = cv2.LUT(lately, _APPEAR_NEED)
+        new_white = ((gain >= need) & (gain > 0) & (mn >= APPEAR_WHITE) & grayish).view(np.uint8)
+        if cv2.countNonZero(new_white) < (APPEAR_MIN_SIZE * win_h) ** 2 * APPEAR_MIN_AREA:
+            return None
+        # a name tag line across the bubble splits what is seen of it in two
+        closed = cv2.morphologyEx(new_white, cv2.MORPH_CLOSE, _JOIN)
+        n, labels, stats, _ = cv2.connectedComponentsWithStats(closed, connectivity=8)
+        lo, hi = APPEAR_MIN_SIZE * win_h, APPEAR_MAX_SIZE * win_h
+        centre = win_w / 2 - crop_left
+        ref_bgr = old[-1][2].astype(np.int16)
+        for i in range(1, n):
+            x, y, w, h, area = (int(v) for v in stats[i])
+            big = max(w, h)
+            if not lo <= big <= hi or abs(x + w / 2 - centre) > MAX_CENTRE_OFFSET * win_w:
+                continue
+            area = int(np.count_nonzero(new_white[y:y + h, x:x + w][labels[y:y + h, x:x + w] == i]))
+            if area < big * big * APPEAR_MIN_AREA:
+                continue
+            # the fish: cyan pixels that changed, in the patch or just round it
+            m = max(2, big // 6)
+            x0, y0 = max(0, x - m), max(0, y - m)
+            x1, y1 = min(bgr.shape[1], x + w + m), min(bgr.shape[0], y + h + m)
+            box = bgr[y0:y1, x0:x1].astype(np.int16)
+            cyan = ((box[..., 0] - box[..., 2]) > 35) & ((box[..., 1] - box[..., 2]) > 15)
+            changed = np.abs(box - ref_bgr[y0:y1, x0:x1]).max(axis=2) >= APPEAR_CHANGED
+            fish = int(np.count_nonzero(cyan & changed))
+            if fish < APPEAR_MIN_CYAN:
+                continue
+            return {"x": x, "y": y, "w": w, "h": h, "size": round(big / win_h, 4),
+                    "fill": round(area / float(big * big), 2), "fish": fish}
+        return None
+
+
+# A shape-check bubble smaller than this (camera far away) must be seen in
+# the same place again APPEAR_STILL later: a snowflake of that size passed
+# every shape check on washed-out captures (Windows HDR), and it moves.
+SMALL_SIZE = 0.04
+
+
+class StillShape:
+    """Confirms small shape-check bubbles by their standing still."""
+
+    def __init__(self):
+        self._seen = None          # (time, centre x, centre y)
+
+    def feed(self, found: Optional[dict], now: float) -> Optional[dict]:
+        """``found``: find_bite_bubble's result for this poll. Returns it when
+        it may count as a bite now."""
+        if found is None:
+            self._seen = None
+            return None
+        if found["size"] >= SMALL_SIZE:
+            return found
+        cx, cy = found["x"] + found["w"] / 2, found["y"] + found["h"] / 2
+        seen = self._seen
+        if seen is None or abs(seen[1] - cx) > APPEAR_STILL_PX or abs(seen[2] - cy) > APPEAR_STILL_PX:
+            self._seen = (now, cx, cy)
+            return None
+        return found if now - seen[0] >= APPEAR_STILL else None

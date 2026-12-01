@@ -1,0 +1,86 @@
+{
+ "source": "metin2-local-server classic instance (rig), 2026-11-30. Strips as wait_for_classic_fish reads them (centred 250 px, upper half), cut to the part round the centre line: strip_x / strip_y = where the cut starts in the strip. File names: <index>_<seconds>.png.",
+ "sequences": {
+  "snow_far": {
+   "window": [
+    800,
+    600
+   ],
+   "bubble_from": 5,
+   "note": "Mount Sohan, camera wheeled out to the game's limit: the bubble sits behind '[GM-TEAM]', the gaps between the letters are snow",
+   "strip_x": 60,
+   "strip_y": 170
+  },
+  "snow_125": {
+   "window": [
+    800,
+    600
+   ],
+   "bubble_from": 5,
+   "note": "Mount Sohan, 1.25x the login distance: lower half of the bubble under the name tag, on snow",
+   "strip_x": 60,
+   "strip_y": 170
+  },
+  "snow_150": {
+   "window": [
+    800,
+    600
+   ],
+   "bubble_from": 5,
+   "note": "Mount Sohan, 1.5x the login distance",
+   "strip_x": 60,
+   "strip_y": 170
+  },
+  "water_far": {
+   "window": [
+    800,
+    600
+   ],
+   "bubble_from": 5,
+   "note": "Yongan bridge, camera at the game's limit: 19 px bubble mostly behind '[GM-TEAM]'",
+   "strip_x": 60,
+   "strip_y": 170
+  },
+  "water_far_1280": {
+   "window": [
+    1280,
+    960
+   ],
+   "bubble_from": 6,
+   "note": "1280x960 window, camera at the game's limit",
+   "strip_x": 30,
+   "strip_y": 300
+  },
+  "snowflake_falling": {
+   "window": [
+    800,
+    600
+   ],
+   "bubble_from": null,
+   "strip_x": 60,
+   "strip_y": 170,
+   "note": "a big snowflake falls past the name tags, 2.6 s before the real bite: no bite (it moves)"
+  },
+  "cast_landing": {
+   "window": [
+    800,
+    600
+   ],
+   "bubble_from": null,
+   "strip_x": 60,
+   "strip_y": 170,
+   "note": "the first 3 s after a real cast (rod swing, float landing): no bite"
+  },
+  "real_bite": {
+   "window": [
+    800,
+    600
+   ],
+   "strip_x": 60,
+   "strip_y": 170,
+   "bubble_from": 7,
+   "note": "a real bite after a real cast at the login distance (40.0 s)"
+  }
+ },
+ "half_distance.png": "camera at half the login distance: a 62 px bubble (0.103 of the height), 800x600"
+}

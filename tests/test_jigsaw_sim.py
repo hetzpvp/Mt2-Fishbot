@@ -26,6 +26,7 @@ from _stubs import install, ROOT
 install()
 
 import jigsaw_bot as jigsaw_module  # noqa: E402
+import dialog_watch  # noqa: E402
 from jigsaw_bot import JigsawBot, FULL_BOARD_MASK  # noqa: E402
 from jigsaw_solver.jigsaw import FIGURES, Jigsaw, SKIP_ACTION  # noqa: E402
 
@@ -557,6 +558,18 @@ class JigsawRealClientInputTests(unittest.TestCase):
         self.assertEqual(game.stray_discard_dialogs, 0, "a confirm went out with no dialog up")
         self.assertEqual(game.errors, [])
 
+    def test_piece_later_than_the_look_is_played_not_discarded(self):
+        # Rig run 20261201_000114: the game drew the piece after the bot had
+        # stopped looking, with something colored (not a piece) under the
+        # cursor meanwhile. The bot discarded a piece it would have known a
+        # moment later. Each piece here comes well after the first look.
+        game = JigsawGame(seed=36, piece_delay=0.5, stray_color=True)
+        rig = Rig([game])
+        self.assertTrue(rig.run(lambda: game.placed >= 3, timeout=60), rig.logs[-12:])
+        self.assertEqual(game.discarded, 0, rig.logs[-12:])
+        self.assertFalse(any("unknown piece" in m for m in rig.logs), rig.logs[-12:])
+        self.assertEqual(game.errors, [])
+
     def test_placement_dialog_is_answered(self):
         # diag 20261122_005427: the server asks "Place the piece here?" after
         # every click on the board; unanswered, no piece ever landed.
@@ -633,6 +646,39 @@ class TwoWindowRoundTests(unittest.TestCase):
                         "a lost crate click was waited out instead of clicked again")
         self.assertFalse(any("Discarding" in m and "unknown" in m for m in rig.logs),
                          "a piece that never came was discarded")
+
+    def test_dialog_left_open_is_known_by_its_look(self):
+        # Rig run 20261130_231751: the Yes on "Open this box?" was lost. Against
+        # the area's older clear picture the open dialog changed it by only
+        # 23.6 (the world behind had shifted; dialog-sized is 25), so it was
+        # taken for gone. Once a crate really opened, its dialog's look is known.
+        world = 31                                      # the sim's world at the Confirm point
+        game = JigsawGame(seed=37, dialog_shade=world + 41)
+        bot = Rig([game]).bots[0]
+        bot.running = True
+        now_clear = bot._confirm_area()
+        game.opening, game.dialog, game.dialog_at = "normal", "open", time.perf_counter()
+        self.assertTrue(bot._wait_for_dialog(now_clear, 0.0))
+        bot._confirm_clear = np.full_like(now_clear, world + 18)   # older picture: the world was lighter
+        self.assertFalse(bot._dialog_still_up(), "23 from the old picture: not dialog-sized")
+        bot._crate_dialog_as = bot._dialog_seen_as
+        bot._learn_yes_look()                           # a piece came: the dialog was real
+        self.assertTrue(bot._dialog_still_up(), "the open dialog has the learned look")
+        self.assertTrue(bot._stale_dialog_up())
+        game.dialog = None                              # closed: the world, 18 from the old picture
+        self.assertFalse(bot._dialog_still_up())
+        self.assertFalse(bot._stale_dialog_up())
+
+    def test_crates_teach_the_yes_look_and_lost_yes_clicks_still_play(self):
+        game = JigsawGame(seed=38, lose_confirms=0.15, confirm_flicker=12)
+        rig = Rig([game])
+        self.assertTrue(rig.run(lambda: game.placed >= 8, timeout=90), rig.logs[-12:])
+        bot = rig.bots[0]
+        self.assertTrue(dialog_watch.learned(bot.confirm_button_pos, bot._YES_LOOK, owner=bot.bot_id))
+        self.assertGreater(game.lost_confirms, 0)
+        self.assertEqual(game.world_clicks, 0, "a Yes went out with no dialog up")
+        self.assertEqual(game.errors, [])
+        self.assertEqual(rig.pauses, [], rig.logs[-12:])
 
     def test_moving_world_behind_confirm_is_not_a_dialog(self):
         game = JigsawGame(seed=32, gives_pieces=False, confirm_flicker=18)
@@ -759,6 +805,20 @@ class ResultDialogTests(unittest.TestCase):
         self.assertTrue(rig.run(lambda: game.completed >= 1 and game.dialog is None and game.placed >= 4,
                                 timeout=60), rig.logs[-12:])
         self.assertLess(game.result_answered_after[0], 0.6)
+
+    def test_lost_ok_click_on_the_result_dialog_is_clicked_again(self):
+        # Rig run 20261201_122507: the OK click at the saved point was not
+        # taken; the next round clicked the crate dialog's Confirm point on
+        # the result dialog's body twice and paused.
+        game = JigsawGame(pieces=[0] * 40, result_delay=0.3, result_button=(150, 520), lose_result_clicks=1)
+        game.board = {(c, r) for c in range(6) for r in range(4)} - {(5, 3), (4, 3)}
+        game.cell_figure = {cell: 4 for cell in game.board}
+        rig = Rig([game], {"jigsaw_post_complete_wait": 0.3, "jigsaw_result_button_pos": [150, 520]})
+        self.assertTrue(rig.run(lambda: game.completed >= 1 and game.dialog is None and game.placed >= 4,
+                                timeout=30), rig.logs[-12:])
+        self.assertEqual(game.lost_result_clicks, 1)
+        self.assertEqual(rig.pauses, [], rig.logs[-12:])
+        self.assertEqual(game.errors, [])
 
 
 class PlacementPointTests(unittest.TestCase):

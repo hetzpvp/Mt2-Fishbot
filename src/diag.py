@@ -1364,6 +1364,9 @@ def window_lines(tag: str, name: str, win) -> List[str]:
         mon = getattr(native, "monitor_of", None)
         if mon is not None:
             lines.append(f"  monitor: {mon(hwnd)}")
+        color = getattr(native, "display_color", None)
+        if color is not None:
+            lines.append(f"  display colour (Windows HDR): {color(hwnd)}")
         if sys.platform != "win32":
             try:
                 lines.append(f"  desktop copy possible (not XWayland): {native.screen_capture_reliable()}")

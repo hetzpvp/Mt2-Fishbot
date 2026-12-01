@@ -156,8 +156,8 @@ def strip_problem(config: dict, grab: Grab, win_w: int, win_h: int, tab_state: s
     tab means they sit on the inventory) and a picture was taken."""
     if tab_state == "ok":
         return None
-    rect, source = inventory_layout.strip_rect(config, win_w, win_h)
-    if source != "tabs":
+    rect, source = inventory_layout.GridLocator().strip(config, win_w, win_h, grab)
+    if source not in ("tabs", "grid"):
         return None
     empty = count_empty_slots(grab(*rect))
     if empty is None or empty > 0:

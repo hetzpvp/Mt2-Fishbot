@@ -182,8 +182,10 @@ class InventoryStripTests(unittest.TestCase):
         screen = InventoryScreen()
         bot, _mouse, _logs = make_inventory_bot(screen)
         x, y, w, h = bot._inventory_rect()
-        lowest_tab = max(p[1] for p in screen.TABS.values())
-        self.assertGreater(y, lowest_tab)
+        self.assertEqual(bot._inv_rect_source, "grid")                # found in the picture
+        # no equipment slot (above the tabs) is in it
+        for ex, ey in screen.EQUIPMENT:
+            self.assertFalse(x <= ex + screen.SLOT // 2 < x + w and y <= ey + screen.SLOT // 2 < y + h)
         self.assertLessEqual(y, screen.GRID[1])                       # no grid row is cut off
         self.assertLessEqual(x, screen.GRID[0])
         self.assertGreaterEqual(x + w, screen.GRID[0] + screen.COLS * screen.SLOT)
@@ -239,6 +241,9 @@ class InventoryStripTests(unittest.TestCase):
     def test_kept_positions_are_dropped_when_the_strip_moves(self):
         screen = InventoryScreen()
         bot, _mouse, _logs = make_inventory_bot(screen)
+        # The rule without a picture: the strip follows the tabs (with the
+        # grid search on, the grid found in the picture does not move)
+        bot.config["inventory_grid_search"] = False
         bot._empty_slot_positions = bot._scan_empty_slots(bot.capture_inventory_area())
         bot._ignored_positions.add((40, 40))
         self.assertTrue(bot._empty_slot_positions)
@@ -346,6 +351,7 @@ class PageSwitchTests(unittest.TestCase):
         screen.fill(3, 7, item)                                       # page 4 looks unlike page 3
         bot, _mouse, _logs = make_inventory_bot(screen)
         bot._PAGE_WAIT_TIMEOUT = 0.3
+        bot._inventory_rect()        # the grid is found once (at the start of a real run)
         for page in (2, 3):
             self.assertTrue(bot._goto_page(screen.TABS[page]))
         self.assertTrue(bot._tab_check_off)
