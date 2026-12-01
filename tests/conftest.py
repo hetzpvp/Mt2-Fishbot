@@ -41,6 +41,18 @@ os.environ["FISHBOT_CONFIG_DIR"] = "."
 # No pause chime or no-bait melody from the speakers while the tests run.
 os.environ["FISHBOT_MUTE"] = "1"
 
+# Test viewer (tools/testviewer): on only when a run folder is given
+# (tools/run_tests.py --viewer, or a run started from the dashboard). Step
+# mode installs its clock here, before any simulation module is imported.
+_VIEWER = bool(os.environ.get("FISHBOT_TESTVIEWER_RUN"))
+if _VIEWER:
+    _tools = os.path.join(ROOT, "tools")
+    if _tools not in sys.path:
+        sys.path.insert(0, _tools)
+    if os.environ.get("FISHBOT_TESTVIEWER_STEP") == "1":
+        from testviewer import probe as _viewer_probe
+        _viewer_probe.install_from_env()
+
 
 def pytest_addoption(parser):
     parser.addoption("--os", action="store_true", default=False,
@@ -54,6 +66,9 @@ def pytest_configure(config):
     config.addinivalue_line("markers", "linux: runs only on Linux")
     config.addinivalue_line("markers", "live: drives the real desktop; needs --live or FISHBOT_LIVE=1")
     config.pluginmanager.register(SlowestFirst(config), "fishbot-slowest-first")
+    if _VIEWER:
+        from testviewer import plugin as _viewer_plugin
+        _viewer_plugin.register(config)
 
 
 class SlowestFirst:

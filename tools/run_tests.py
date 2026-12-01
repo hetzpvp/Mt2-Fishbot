@@ -17,6 +17,9 @@ Runs the test suites, the same way on Windows, Linux and in CI.
     python tools/run_tests.py --serial     unit tests in one process (default:
                                            in parallel, see below).
     python tools/run_tests.py --no-real    skip the real-client tests (below).
+    python tools/run_tests.py --viewer     record every test for the test viewer
+                                           (screens, bot inputs, assertions;
+                                           python tools/testviewer shows them).
 
 Real-client tests (tests/realclient, Linux, on by default): the bot against
 real Metin2 clients of the local test rig (metin2-local-server: two server
@@ -54,7 +57,8 @@ import sys
 import time
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-_FLAGS = ("--os", "--live", "--xvfb", "--serial", "--no-real")
+_FLAGS = ("--os", "--live", "--xvfb", "--serial", "--no-real", "--viewer")
+_PHASE = "FISHBOT_TESTVIEWER_PHASE"     # which pytest process a recorded test ran in
 
 
 def _parallel_args(argv) -> list:
@@ -116,6 +120,14 @@ def main(argv) -> int:
         sys.exit("--live can't use --xvfb: real input devices reach the real desktop, not a virtual display")
     if xvfb and not sys.platform.startswith("linux"):
         sys.exit("--xvfb is Linux only")
+    if "--viewer" in argv and not os.environ.get("FISHBOT_TESTVIEWER_RUN"):
+        # A run folder of its own (a run started from the dashboard brings one)
+        sys.path.insert(0, os.path.join(ROOT, "tools"))
+        from testviewer import common as viewer
+        os.environ["FISHBOT_TESTVIEWER_RUN"] = viewer.new_run("run_tests.py " + " ".join(argv),
+                                                              ["tools/run_tests.py", *argv])
+        print(f"Test viewer: recording into {os.environ['FISHBOT_TESTVIEWER_RUN']} "
+              f"(python tools/testviewer to watch)")
 
     # Worker-count options only go to the unit tests: the OS-layer tests share
     # one desktop (focus, cursor) and must run one at a time.
@@ -153,7 +165,8 @@ def main(argv) -> int:
         where = f" on virtual display {vd.display}" if vd else ""
         print(f"\n===== {label}{where} =====", flush=True)
         try:
-            env = vd.env if vd else None
+            env = dict(vd.env if vd else os.environ, **{_PHASE: "os" if display == "xvfb" or "OS" in label
+                                                        else "unit"})
             if display in ("real-parallel", "real-serial"):
                 env = dict(os.environ, FISHBOT_REALCLIENT="1",
                            FISHBOT_REALCLIENT_STAMP=time.strftime("%Y%m%d_%H%M%S"))
@@ -200,7 +213,8 @@ def _run_per_instance(per_instance: dict, env: dict, parallel: bool) -> int:
     import threading
 
     def start(inst, args):
-        return subprocess.Popen([sys.executable, "-m", "pytest", "-rs", *args], cwd=ROOT, env=env,
+        return subprocess.Popen([sys.executable, "-m", "pytest", "-rs", *args], cwd=ROOT,
+                                env=dict(env, **{_PHASE: inst}),
                                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1)
 
     def pump(inst, proc):

@@ -1,0 +1,103 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Fishbot test viewer</title>
+<link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+<header>
+  <div class="brand">Test viewer</div>
+  <select id="runSel" title="Recorded runs"></select>
+  <span id="runInfo" class="muted"></span>
+  <div class="spacer"></div>
+  <label title="Switch to the test that is running, and show it live"><input type="checkbox" id="watchRunning" checked> follow running</label>
+  <label title="The bot's own diagnostic lines (decisions, state, analysis) go to the timeline. Slower."><input type="checkbox" id="optDetail"> detail log</label>
+  <select id="optMode" title="How runs started here go">
+    <option value="sequential" selected>one test at a time</option>
+    <option value="parallel">parallel (8 workers, fast)</option>
+  </select>
+  <button id="btnRunSel" title="Run the selected test, file or category">▶ Run</button>
+  <button id="btnStep" class="accent" title="Run the selected test one step at a time (simulation and unit tests)">⏯ Step</button>
+  <button id="btnUnit" title="Every unit test (not the real clients, not the OS layer)">All unit tests</button>
+  <button id="btnStop" class="danger" title="Stop the run started from here">■ Stop</button>
+</header>
+<main>
+  <aside id="side">
+    <div class="tabs" id="sideTabs">
+      <button data-tab="tests" class="on">Tests</button>
+      <button data-tab="real">Real clients</button>
+      <button data-tab="audit">Audit</button>
+    </div>
+    <div id="tabTests" class="pane">
+      <input id="filter" placeholder="filter: words, kind:sim, status:failed, flag:weak, has:finding" spellcheck="false">
+      <div id="treeInfo" class="muted small"></div>
+      <div id="tree"></div>
+    </div>
+    <div id="tabReal" class="pane" hidden>
+      <div id="realHead"></div>
+      <div id="realTree"></div>
+    </div>
+    <div id="tabAudit" class="pane" hidden>
+      <div id="auditHead"></div>
+      <div id="auditList"></div>
+    </div>
+  </aside>
+
+  <section id="center">
+    <div id="liveStrip"></div>
+    <div id="screens"><div class="empty">Select a test on the left. Screens of the bots and the pictures the test loads show here.</div></div>
+    <div id="stepbar" hidden>
+      <span class="label">Step</span>
+      <span id="held" class="held">running</span>
+      <button id="sNext" class="accent" title="Let the held step go (n)">Next</button>
+      <button id="sAssert" title="Run until the next check (assertion)">To next check</button>
+      <button id="sCont" title="Run freely (still recorded)">Continue</button>
+      <button id="sPause" title="Hold at the next step">Pause</button>
+      <span class="sep"></span>
+      <span class="muted">hold at:</span>
+      <label><input type="checkbox" data-break="lines" checked> test lines</label>
+      <label><input type="checkbox" data-break="clicks" checked> clicks</label>
+      <label><input type="checkbox" data-break="keys" checked> keys</label>
+      <label><input type="checkbox" data-break="moves"> moves</label>
+      <span id="sWins"></span>
+    </div>
+    <div id="transport">
+      <button id="bFirst" title="First event">⏮</button>
+      <button id="bPrev" title="Previous shown event (←)">◀</button>
+      <button id="bPlay" title="Play (space)">▶</button>
+      <button id="bNext" title="Next shown event (→)">▶|</button>
+      <button id="bNextAct" title="Next bot input">next input</button>
+      <button id="bNextCheck" title="Next check">next check</button>
+      <input type="range" id="slider" min="0" max="0" value="0">
+      <span id="tpos" class="mono"></span>
+      <select id="speed" title="Play speed"><option>0.25</option><option>0.5</option><option selected>1</option><option>2</option><option>4</option></select>
+      <label title="Jump to the newest event while the test runs"><input type="checkbox" id="follow" checked> follow</label>
+    </div>
+  </section>
+
+  <section id="detail">
+    <div id="thead"><div class="empty">No test selected.</div></div>
+    <div class="tabs" id="detailTabs">
+      <button data-dtab="timeline" class="on">Timeline</button>
+      <button data-dtab="source">Source</button>
+      <button data-dtab="checks">Checks</button>
+      <button data-dtab="failure">Failure</button>
+      <button data-dtab="files">Session files</button>
+      <button data-dtab="log">Run log</button>
+    </div>
+    <div id="dTimeline" class="dpane">
+      <div id="evFilters"></div>
+      <div id="evList" class="vlist"><div class="vspace"></div></div>
+    </div>
+    <div id="dSource" class="dpane" hidden></div>
+    <div id="dChecks" class="dpane" hidden></div>
+    <div id="dFailure" class="dpane" hidden></div>
+    <div id="dFiles" class="dpane" hidden></div>
+    <div id="dLog" class="dpane" hidden><pre id="runLog"></pre></div>
+  </section>
+</main>
+<script src="/static/app.js"></script>
+</body>
+</html>

@@ -37,6 +37,12 @@ POSITIONS_800x600 = {
 }
 
 
+def _viewer():
+    """The test viewer's recorder when it is on in this process, else None."""
+    probe = sys.modules.get("testviewer.probe")
+    return probe if probe is not None and probe.active() else None
+
+
 def _block_uinput() -> None:
     """uinput devices are read by the real desktop: never create one here."""
     import input_backend
@@ -140,7 +146,12 @@ class BotRun:
         diag.ENABLED = True
         FishingBot.reset_session_state()
         JigsawBot.reset_learned_settings()
+        viewer = _viewer()
+        if viewer:
+            viewer.ensure_patched()          # before the bots get their status callbacks
         made = [self._make(*s) for s in self.specs]
+        if viewer:
+            self._show_in_viewer(viewer.RECORDER)
         old_hook = threading.excepthook
         old_exc = diag.exc
 
@@ -188,6 +199,18 @@ class BotRun:
             threading.excepthook = old_hook
             diag.exc = old_exc
         return self.results
+
+    def _show_in_viewer(self, rec) -> None:
+        """Each client's window as a screen of the test viewer (read on the
+        viewer's own thread, about once a second and after each bot input)."""
+        def render(client, w, h):
+            from platforms import x11
+            return x11.render_window(client.window, w, h)
+        rec.note_session(self.run_dir)
+        for kind, client, slot, *_ in self.specs:
+            w, h = client.geometry.get("width", 800), client.geometry.get("height", 600)
+            rec.add_window(f"W{slot + 1}", f"{kind} on {client.account}",
+                           lambda c=client, w=w, h=h: render(c, w, h))
 
     def _collect(self) -> None:
         for res in self.results.values():
