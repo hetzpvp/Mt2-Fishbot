@@ -302,6 +302,8 @@ class AppearWatch:
             area = int(np.count_nonzero(new_white[y:y + h, x:x + w][labels[y:y + h, x:x + w] == i]))
             if area < big * big * APPEAR_MIN_AREA:
                 continue
+            if _on_text_line(new_white, x, y, w, h):
+                continue
             # the fish: cyan pixels that changed, in the patch or just round it
             m = max(2, big // 6)
             x0, y0 = max(0, x - m), max(0, y - m)
@@ -315,6 +317,32 @@ class AppearWatch:
             return {"x": x, "y": y, "w": w, "h": h, "size": round(big / win_h, 4),
                     "fill": round(area / float(big * big), 2), "fish": fish}
         return None
+
+
+APPEAR_TEXT_SPAN = 3.0      # new white this many times the patch's size wide along its rows: a text line
+APPEAR_TEXT_GAP = 10        # px between the new white of neighbouring letters (thin strokes may not count)
+
+
+def _on_text_line(new_white: np.ndarray, x: int, y: int, w: int, h: int) -> bool:
+    """True when the new white patch is a few letters of a line of text
+    that just came up (a chat line over a head: "anyone selling fish?" with
+    the coloured name tag next to it passed as a bubble with its fish; chaos
+    run 2026-12-04). New white runs along the patch's rows, letter after
+    letter, well past it; a bubble's new white ends with the bubble."""
+    band = new_white[y:y + h]
+    cols = np.flatnonzero(band.any(axis=0))
+    if cols.size == 0:
+        return False
+    lo, hi = x, x + w - 1
+    for c in cols[cols < lo][::-1]:          # walk out to the left over small gaps
+        if lo - c > APPEAR_TEXT_GAP:
+            break
+        lo = c
+    for c in cols[cols > hi]:
+        if c - hi > APPEAR_TEXT_GAP:
+            break
+        hi = c
+    return hi - lo + 1 >= APPEAR_TEXT_SPAN * max(w, h)
 
 
 # A shape-check bubble smaller than this (camera far away) must be seen in
@@ -343,3 +371,233 @@ class StillShape:
             self._seen = (now, cx, cy)
             return None
         return found if now - seen[0] >= APPEAR_STILL else None
+
+
+# ---------------------------------------------------------------------------
+# Another emoticon in the bubble, not the bite
+#
+# Every emoticon of the game is drawn in the same white speech bubble over a
+# character's head; the fishing bite is emoticon 11 (hook + cyan fish). The
+# others (sweat, money, carrot, hearts, bomb, sun, cloud, "Sorry", "!", "?")
+# passed the bubble checks above and the picture match: in the chaos run of
+# 2026-12-04 (tests/realclient/test_chaos_classic.py) a character showing
+# emotes "caught" 44 fish with 23 worms, every false bite ~3 s after one of
+# its emotes. A player's own emotes, or a neighbour's standing on the same
+# spot, do that on any server.
+#
+# So a bubble's icon is compared with the emoticons as the stock client draws
+# them (assets/fishing/classic_emotes/eNN_k.png, cut from the test rig by
+# tools/realclient/record_emotes.py + build_emote_refs.py), and a bubble that
+# looks clearly more like another emoticon than like the bite is no bite.
+# Clearly: a server may draw its bite icon differently (Elaris: mirrored,
+# larger), so the bite reference only has to be beaten by a margin, by an
+# emoticon that matches well itself; a bubble that is unlike all of them
+# stays a bite.
+
+EMOTE_REF_SIZE = 32         # px: the references are the disc's square crop at this size
+BITE_EMOTE = 11
+EMOTE_MIN_SCORE = 0.55      # the emoticon itself must match this well ...
+EMOTE_MARGIN = 0.08         # ... and this much better than the bite
+EMOTE_INNER = 0.78          # radius compared, share of the disc's (inside the black ring)
+EMOTE_CYAN_FISH = 0.04      # cyan share of the disc that is the bite's fish (bites 0.09-0.13)
+# Emoticons with cyan of their own, and the most cyan they may show to
+# still overrule the bite: sweat (blue drop on a bluish disc, up to 13 %),
+# storm cloud (blue lightning, under 4 % by hue). Every other emoticon has
+# none: with the fish's cyan in the disc it can't be one of them.
+CYAN_EMOTES = {0: 1.0, 7: 0.05}
+SWEAT_EMOTE = 0
+SWEAT_TINT = 0.08            # disc tint ((B-R)/B of its white): sweat 0.15-0.18, every other bubble <= 0.01
+SWEAT_MIN_SCORE = 0.4
+
+_emote_refs = None
+
+
+def _load_emote_refs():
+    """{emoticon number: [32x32 BGR float32 references]} ({} when missing).
+    The bite's references come mirrored too: Elaris draws its icon so."""
+    global _emote_refs
+    if _emote_refs is None:
+        import glob
+        import os
+        import re
+        from utils import get_resource_path
+        folder = get_resource_path(os.path.join("assets", "fishing", "classic_emotes"))
+        refs = {}
+        for path in sorted(glob.glob(os.path.join(folder, "e*.png"))):
+            m = re.match(r"e(\d+)_\d+\.png$", os.path.basename(path))
+            img = cv2.imread(path)
+            if m and img is not None and img.shape[:2] == (EMOTE_REF_SIZE, EMOTE_REF_SIZE):
+                n = int(m.group(1))
+                refs.setdefault(n, []).append(img.astype(np.float32))
+                if n == BITE_EMOTE:
+                    refs[n].append(cv2.flip(img, 1).astype(np.float32))
+        _emote_refs = refs if BITE_EMOTE in refs and len(refs) > 1 else {}
+    return _emote_refs
+
+
+# Only the inside of the disc is compared: the white disc and its black ring
+# are the same for every emoticon and made them all look alike (0.6 for a
+# bite against "money", "Sorry" and "!").
+_r = (np.arange(EMOTE_REF_SIZE) - (EMOTE_REF_SIZE - 1) / 2.0) / (EMOTE_REF_SIZE / 2.0)
+_EMOTE_MASK = np.repeat(((_r[None, :] ** 2 + _r[:, None] ** 2) <= EMOTE_INNER ** 2)
+                        .astype(np.float32)[..., None], 3, axis=2)
+del _r
+
+
+def locate_disc(frame_bgr: np.ndarray, cx: float, cy: float, approx_d: float):
+    """The white bubble disc near (cx, cy), about approx_d px across:
+    (centre x, centre y, diameter) in frame pixels, or None."""
+    h, w = frame_bgr.shape[:2]
+    r = int(max(8, approx_d * 1.6))
+    x0, y0 = max(0, int(cx) - r), max(0, int(cy) - r)
+    x1, y1 = min(w, int(cx) + r), min(h, int(cy) + r)
+    if x1 - x0 < 8 or y1 - y0 < 8:
+        return None
+    patch = frame_bgr[y0:y1, x0:x1]
+    mn = patch.min(axis=2)
+    sat = patch.max(axis=2).astype(np.int16) - mn
+    best = None
+    for cut in WHITE_CUTS[:3]:
+        white = ((mn >= cut) & (sat <= MAX_WHITE_SATURATION)).astype(np.uint8)
+        # the icon makes holes and cuts the ring: close them, the disc is one blob then
+        white = cv2.morphologyEx(white, cv2.MORPH_CLOSE, _CLOSE)
+        n, _, stats, cents = cv2.connectedComponentsWithStats(white)
+        for i in range(1, n):
+            bx, by, bw, bh, area = stats[i]
+            d = (bw + bh) / 2.0
+            if not (0.55 * approx_d <= d <= 1.7 * approx_d) or not (0.7 <= bw / max(1, bh) <= 1.4):
+                continue
+            if area < 0.45 * bw * bh:
+                continue
+            ccx, ccy = x0 + bx + bw / 2.0, y0 + by + bh / 2.0
+            dist = ((ccx - cx) ** 2 + (ccy - cy) ** 2) ** 0.5
+            if best is None or dist < best[0]:
+                best = (dist, ccx, ccy, d)
+        if best is not None:
+            break
+    if best is None:
+        return None
+    return int(round(best[1])), int(round(best[2])), best[3]
+
+
+def emote_scores(frame_bgr: np.ndarray, x: float, y: float, w: float, h: float) -> Optional[dict]:
+    """{emoticon: best match of its references} round the box (x, y, w, h)
+    where a bubble was found, or None without references. The box can be
+    the whole disc, its visible part (a big heart or the cloud hide the
+    ring, a text line covers its lower half) or a little off: the
+    references are searched in the box grown by 60 %, with the disc taken
+    0.55-1.2x the box's larger side."""
+    refs = _load_emote_refs()
+    if not refs:
+        return None
+    side = float(max(w, h))
+    if side < 8:
+        return None
+    fh, fw = frame_bgr.shape[:2]
+    m = 0.6 * side
+    x0, y0 = max(0, int(x - m)), max(0, int(y - m))
+    x1, y1 = min(fw, int(x + w + m)), min(fh, int(y + h + m))
+    region = frame_bgr[y0:y1, x0:x1, :3]
+    out = {}
+    for f in (0.55, 0.65, 0.75, 0.87, 1.0, 1.1, 1.2):
+        k = EMOTE_REF_SIZE / (side * f)          # reference px per frame px
+        rw, rh = int(round(region.shape[1] * k)), int(round(region.shape[0] * k))
+        if rw < EMOTE_REF_SIZE or rh < EMOTE_REF_SIZE:
+            continue
+        r = cv2.resize(region, (rw, rh), interpolation=cv2.INTER_AREA if k < 1 else cv2.INTER_LINEAR)
+        r = r.astype(np.float32)
+        for n, lst in refs.items():
+            best = max(float(np.nan_to_num(cv2.matchTemplate(r, ref, cv2.TM_CCOEFF_NORMED, mask=_EMOTE_MASK)).max())
+                       for ref in lst)
+            if best > out.get(n, -1.0):
+                out[n] = best
+    return out or None
+
+
+def _cyan_share(frame_bgr: np.ndarray, cx: float, cy: float, d: float) -> float:
+    """Share of the disc (centre, diameter; inside its ring) that is
+    saturated cyan: the bite's fish. By hue, so a dark or bright client
+    keeps it."""
+    r = 0.5 * d * EMOTE_INNER
+    fh, fw = frame_bgr.shape[:2]
+    x0, y0 = max(0, int(cx - r)), max(0, int(cy - r))
+    x1, y1 = min(fw, int(cx + r) + 1), min(fh, int(cy + r) + 1)
+    if x1 - x0 < 4 or y1 - y0 < 4:
+        return 0.0
+    hsv = cv2.cvtColor(np.ascontiguousarray(frame_bgr[y0:y1, x0:x1, :3]), cv2.COLOR_BGR2HSV)
+    yy, xx = np.mgrid[y0:y1, x0:x1]
+    disc = (xx - cx) ** 2 + (yy - cy) ** 2 <= r * r
+    cyan = ((hsv[..., 0] >= 80) & (hsv[..., 0] <= 108) & (hsv[..., 1] >= 90) & (hsv[..., 2] >= 70))
+    return float(cyan[disc].mean()) if disc.any() else 0.0
+
+
+def _disc_tint(frame_bgr: np.ndarray, cx: float, cy: float, d: float) -> float:
+    """How blue the white of the disc is: (blue - red) / blue over its
+    brighter half. The bite's disc and those of most emoticons are white
+    (0.00-0.01); "sweat" draws its disc light blue (0.15-0.18)."""
+    r = 0.5 * d * EMOTE_INNER
+    fh, fw = frame_bgr.shape[:2]
+    x0, y0 = max(0, int(cx - r)), max(0, int(cy - r))
+    x1, y1 = min(fw, int(cx + r) + 1), min(fh, int(cy + r) + 1)
+    if x1 - x0 < 4 or y1 - y0 < 4:
+        return 0.0
+    yy, xx = np.mgrid[y0:y1, x0:x1]
+    px = frame_bgr[y0:y1, x0:x1, :3][(xx - cx) ** 2 + (yy - cy) ** 2 <= r * r].astype(np.float32)
+    if len(px) < 8:
+        return 0.0
+    mn = px.min(axis=1)
+    bright = px[mn >= np.percentile(mn, 50)]
+    return float(np.median((bright[:, 0] - bright[:, 2]) / (bright[:, 0] + 1.0)))
+
+
+def _has_colour(frame_bgr: np.ndarray, x, y, w, h) -> bool:
+    """Is there colour round the bubble at all (no gray capture)?"""
+    fh, fw = frame_bgr.shape[:2]
+    m = max(w, h)
+    box = frame_bgr[max(0, int(y - m)):min(fh, int(y + h + m)), max(0, int(x - m)):min(fw, int(x + w + m)), :3]
+    if box.size == 0:
+        return False
+    return float((box.max(axis=2).astype(np.int16) - box.min(axis=2)).mean()) >= 6.0
+
+
+def other_emote(frame_bgr: np.ndarray, x: float, y: float, w: float, h: float):
+    """The emoticon number when the bubble found in the box (x, y, w, h) of
+    ``frame_bgr`` shows another emoticon than the fishing bite (see above),
+    else None (a bite, or no telling). Second value: the scores, for the
+    diagnostic log (with "cyan", the fish's share of the disc).
+
+    The pictures alone could not tell every server's bite from all the
+    emoticons: Elaris' mirrored, shaded bite looked more like "money" (0.80)
+    than like the stock bite (0.70). Its cyan fish tells it: inside the disc
+    9-13 % of the pixels are saturated cyan on every bite seen (rig, Elaris,
+    title tags; 6 % blurred 5x5), none on 9 of the 11 emoticons (see
+    CYAN_EMOTES for the other two). An emoticon only overrules the bite
+    when the bubble holds no more cyan than that emoticon shows itself,
+    and then only when it clearly matches better than the bite. A gray
+    capture has no cyan to go by: no veto there (as before this check)."""
+    scores = emote_scores(frame_bgr, x, y, w, h)
+    if not scores or BITE_EMOTE not in scores or len(scores) < 2:
+        return None, scores
+    if not _has_colour(frame_bgr, x, y, w, h):
+        return None, scores
+    cx, cy, d = x + w / 2.0, y + h / 2.0, float(max(w, h))
+    discs = [(cx, cy, d)]
+    found = locate_disc(frame_bgr, cx, cy, d)
+    if found is not None:
+        discs.append(found)
+    cyan = max(_cyan_share(frame_bgr, *dc) for dc in discs)
+    tint = min(_disc_tint(frame_bgr, *dc) for dc in discs)
+    scores = dict(scores, cyan=round(cyan, 3), tint=round(tint, 3))
+    if tint >= SWEAT_TINT and scores.get(SWEAT_EMOTE, 0.0) >= SWEAT_MIN_SCORE:
+        # A light blue disc: "sweat" (its blue counts as cyan, and at a far
+        # camera its stripes blur into something like "money")
+        return SWEAT_EMOTE, scores
+    bite = scores[BITE_EMOTE]
+    rivals = [(n, v) for n, v in scores.items()
+              if isinstance(n, int) and n != BITE_EMOTE and cyan < CYAN_EMOTES.get(n, EMOTE_CYAN_FISH)]
+    if not rivals:
+        return None, scores
+    other, best = max(rivals, key=lambda t: t[1])
+    if best >= EMOTE_MIN_SCORE and best >= bite + EMOTE_MARGIN:
+        return other, scores
+    return None, scores

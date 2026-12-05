@@ -328,9 +328,44 @@ def find_dialogs(before: np.ndarray, now: np.ndarray, prev: Optional[np.ndarray]
         if w < 120 or h < 40 or w > 0.9 * width or h > 0.9 * height or area < 0.6 * w * h:
             continue
         buttons = _buttons(now, (x, y, w, h))
+        if not buttons:
+            # Something next to the panel that changed too (a name tag over
+            # a character just above it: chaos run 2026-12-04) joined it, and
+            # the world in the rect hid the buttons' contrast: the panel
+            # itself is the part whose rows and columns are nearly all changed
+            x, y, w, h = _dense_part(mask, (x, y, w, h))
+            if w >= 120 and h >= 40:
+                buttons = _buttons(now, (x, y, w, h))
         if buttons:
             found.append(((x, y, w, h), buttons))
     return found
+
+
+def _dense_part(mask: np.ndarray, rect, fill: float = 0.85):
+    """``rect`` shrunk to its rows and columns that are at least ``fill``
+    set in ``mask`` (one band of them, the longest)."""
+    x, y, w, h = rect
+    part = mask[y:y + h, x:x + w] > 0
+
+    def band(share):
+        best, start, best_span = None, None, 0
+        for i, ok in enumerate(list(share >= fill) + [False]):
+            if ok and start is None:
+                start = i
+            elif not ok and start is not None:
+                if i - start > best_span:
+                    best, best_span = (start, i), i - start
+                start = None
+        return best
+
+    rows = band(part.mean(axis=1))
+    if rows is None:
+        return x, y, 0, 0
+    part = part[rows[0]:rows[1]]
+    cols = band(part.mean(axis=0))
+    if cols is None:
+        return x, y, 0, 0
+    return x + cols[0], y + rows[0], cols[1] - cols[0], rows[1] - rows[0]
 
 
 PANEL_CHANGE = 30       # least gray change a dialog's board makes over the world behind it (real: 40-60)

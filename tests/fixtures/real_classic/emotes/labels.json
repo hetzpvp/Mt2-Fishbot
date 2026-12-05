@@ -1,0 +1,33 @@
+{
+ "source": "tools/realclient/record_emotes.py on the test rig's classic client (800x600, snow), frames on which the bot without the emoticon check saw a bite; value = emoticon shown (11 = the bite)",
+ "emoticon": {
+  "e00_z0.7_00.png": 0,
+  "e00_z1.0_00.png": 0,
+  "e00_z1.3_00.png": 0,
+  "e01_z0.7_02.png": 1,
+  "e01_z1.0_05.png": 1,
+  "e02_z0.7_00.png": 2,
+  "e02_z1.0_01.png": 2,
+  "e03_z0.7_00.png": 3,
+  "e03_z1.0_01.png": 3,
+  "e04_z0.7_17.png": 4,
+  "e04_z1.0_19.png": 4,
+  "e05_z1.0_20.png": 5,
+  "e06_z0.7_02.png": 6,
+  "e06_z1.0_01.png": 6,
+  "e07_z1.0_06.png": 7,
+  "e08_z0.7_01.png": 8,
+  "e08_z1.0_02.png": 8,
+  "e08_z1.3_06.png": 8,
+  "e09_z0.7_01.png": 9,
+  "e09_z1.0_01.png": 9,
+  "e10_z0.7_01.png": 10,
+  "e10_z1.0_01.png": 10,
+  "e11_z0.7_00.png": 11,
+  "e11_z0.7_01.png": 11,
+  "e11_z1.0_00.png": 11,
+  "e11_z1.0_01.png": 11,
+  "e11_z1.3_00.png": 11,
+  "e11_z1.3_01.png": 11
+ }
+}

@@ -179,6 +179,19 @@ class RigSession:
                 out[acc] = c
         return out
 
+    def chaos_log(self, account: str) -> list:
+        """The client's chaos events (metin2-local-server root/testchaos.py):
+        [{"t": unix time, "ev": "invite_open" | "invite_accept" | "hitch" | ...}]."""
+        return testrig().chaos_log(self.instance, account)
+
+    def net_log(self, since: float = 0) -> list:
+        """Lag spikes of the network profile: [{"t", "delay_ms", "len_ms"}]."""
+        self._env()
+        try:
+            return testrig().net_log(self.instance, since)
+        except Exception:
+            return []
+
     def close(self) -> None:
         """End of the test run: clients off; the VM off again if it was off."""
         try:

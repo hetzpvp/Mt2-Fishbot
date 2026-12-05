@@ -35,13 +35,21 @@ for p in (RC, os.path.join(ROOT, "src")):
         sys.path.insert(0, p)
 
 ENABLED = os.environ.get("FISHBOT_REALCLIENT") == "1"
+# test_chaos_*.py: the same clients made laggy and unreliable at random
+# (network lag, server refusals, late windows, foreign dialogs; see
+# docs/REAL_CLIENT_TESTS.md). Long and random, so only on request:
+# tools/run_tests.py --chaos (or FISHBOT_REALCLIENT_CHAOS=1).
+CHAOS = os.environ.get("FISHBOT_REALCLIENT_CHAOS") == "1"
 
 
 def pytest_collection_modifyitems(config, items):
     for item in items:
         if not str(item.path).startswith(HERE + os.sep):
             continue
-        if not ENABLED:
+        if os.path.basename(str(item.path)).startswith("test_chaos_") and not CHAOS:
+            item.add_marker(pytest.mark.skip(
+                reason="chaos test (tools/run_tests.py --chaos, or FISHBOT_REALCLIENT_CHAOS=1)"))
+        elif not ENABLED:
             item.add_marker(pytest.mark.skip(
                 reason="real-client test (tools/run_tests.py runs them; or FISHBOT_REALCLIENT=1)"))
         elif os.environ.get("PYTEST_XDIST_WORKER"):

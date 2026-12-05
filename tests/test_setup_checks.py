@@ -133,6 +133,28 @@ class InRunCheckTests(unittest.TestCase):
         self.assertEqual(bot.stop_reason, bot.STOP_DROP_FAILING)
         self.assertIn("check Confirm", bot.stop_message)
 
+    def test_drops_failed_under_an_invite_or_a_notice_do_not_count(self):
+        """Chaos run 2026-12-04 (classic client, test rig): a party invite,
+        then a notice "Your connection is unstable.", then an invite again
+        lay over the drop dialog's place; the three drops failed and the bot
+        stopped as if Confirm were set wrong. Real frames of that run."""
+        dialogs = os.path.join(ROOT, "tests", "fixtures", "dialogs")
+        clear, invite, notice = (cv2.imread(os.path.join(dialogs, f"classic_{n}.png"), cv2.IMREAD_GRAYSCALE)
+                                 for n in ("clear", "party_invite", "notice"))
+        bot, _mouse, _logs = make_inventory_bot(InventoryScreen())
+        bot._clear_view = clear
+        for shown in (invite, notice, invite, notice):
+            bot._gray_window = lambda shown=shown: shown
+            bot._drop_failed("check Confirm.")
+        self.assertTrue(bot.running)
+        self.assertEqual(bot._drop_failures, 0)
+        # nothing in the way: a wrong Confirm point still stops it
+        bot._gray_window = lambda: clear
+        for _ in range(bot._DROP_FAILURE_LIMIT):
+            bot._drop_failed("check Confirm.")
+        self.assertFalse(bot.running)
+        self.assertEqual(bot.stop_reason, bot.STOP_DROP_FAILING)
+
     def test_catches_never_recognized_stop_the_bot(self):
         bot, _mouse, _logs = make_inventory_bot(InventoryScreen())
         for _ in range(bot._UNRECOGNIZED_LIMIT - 1):

@@ -77,6 +77,16 @@ SPECIAL = 6            # the piece a special crate always gives: 3 columns x 2 r
 # Where a real client holds each figure, in cells from its top-left corner
 # (measured; see JigsawBot._HOTSPOTS). The special piece is not measured.
 HOTSPOTS = {0: (0.5, 0.5), 1: (0.5, 1.5), 2: (0.5, 0.5), 3: (0.5, 0.5), 4: (0.5, 0.5), 5: (1.25, 0.5)}
+# How a client turns a click into the piece's top-left cell: the cell under
+# the cursor minus a grip (cols, rows), then the piece's box is pushed back
+# inside the board (every client source read does that: the stock grid
+# picker, globalmetin's fish picker, the test rig's client). The grip differs
+# between servers. Reference (official, globalmetin, Akira): the line of 3 is
+# gripped by its middle row, 3-wide pieces by their middle column. Some
+# servers grip every piece by its top-left cell (player video 2026-12-04:
+# the line aimed at rows 0-2 landed on rows 1-3, every time).
+REFERENCE_GRIPS = {1: (0, 1), 5: (1, 0), SPECIAL: (1, 0)}
+TOP_LEFT_GRIPS = {}
 SPECIAL_FILE = "Jigsaw_piece_deluxe.png"
 
 
@@ -95,8 +105,11 @@ class JigsawGame:
                  dialog_shade=190, full_pages=(), discard_delay=0.0, place_dialog=False,
                  result_button=(W // 2, int(H * 0.63)), result_delay=0.05, puzzle_at=None,
                  lose_crate_clicks=0.0, confirm_flicker=0, flicker_period=0.12, stray_color=False,
-                 lose_result_clicks=0):
+                 lose_result_clicks=0, dialog_text=False, invites=None, reask=False, grips=None):
         self.left, self.top = left, top
+        # Grip per figure, (cols, rows) from the top-left cell; missing = (0, 0).
+        self.grips = REFERENCE_GRIPS if grips is None else grips
+        self.refused = []                  # board clicks the game took as "does not fit"
         self.puzzle_at = puzzle_at
         if puzzle_at is None:
             self.grid, self.cell, self.slot_pos = GRID, CELL, SLOTS
@@ -172,6 +185,26 @@ class JigsawGame:
         self.page_clicks = 0
         self.early_confirms = 0            # confirm clicked before its dialog was up
         self.stray_discard_dialogs = 0     # "Discard this piece?" asked by a left click beside the board
+        # Dialogs with their message line in white, like a real client's
+        # (the bot tells its own dialogs from others by it)
+        self.dialog_text = dialog_text
+        # Like the real client: the question dialog does not block the
+        # window, and a crate clicked while "Open this box?" is open (or
+        # still coming) closes it and asks again, late again
+        self.reask = reask
+        self.reasked = 0
+        # Someone else's question dialog (a party / guild invite) in the
+        # same place and with the same Yes as the jigsaw's, drawn over
+        # everything: (first, every, ttl) seconds, ttl None = until answered.
+        self.invites = invites
+        self.invite = None                 # (text, until) while one is open
+        self.invite_next = None if invites is None else time.perf_counter() + invites[0]
+        self.invites_shown = 0
+        self.invites_accepted = 0          # its Yes clicked after a frame showed it: a wrong action
+        # Yes clicked on an invite no frame had shown yet (it came between the
+        # bot's last look and the press): no screen reader can avoid that
+        self.invites_unseen_clicks = 0
+        self.invite_shown = False
 
         rng = np.random.default_rng(seed)
         # Dark, low-contrast window background (same value on all channels)
@@ -205,6 +238,28 @@ class JigsawGame:
             return self.rng.uniform(*value)
         return value
 
+    def _invite_up(self):
+        now = time.perf_counter()
+        if self.invite is not None and self.invite[1] is not None and now >= self.invite[1]:
+            self.invite = None             # expired
+        if self.invite is None and self.invite_next is not None and now >= self.invite_next:
+            first, every, ttl = self.invites
+            name = self.rng.choice(["Kaelthar", "Lyria", "MoonBlade"])
+            self.invite = (f"{name} invites you to a party.", None if ttl is None else now + ttl)
+            self.invite_shown = False
+            self.invites_shown += 1
+            self.invite_next = now + every
+        return self.invite is not None
+
+    _TEXTS = {"open": "Open this box?", "discard": "Discard this piece?", "place": "Place the piece here?",
+              "result": "Puzzle complete!"}
+
+    @staticmethod
+    def _text(frame, text, centre_y):
+        size = cv2.getTextSize(text, cv2.FONT_HERSHEY_SIMPLEX, 0.42, 1)[0]
+        cv2.putText(frame, text, (W // 2 - size[0] // 2, centre_y + size[1] // 2), cv2.FONT_HERSHEY_SIMPLEX,
+                    0.42, (235, 235, 235), 1, cv2.LINE_AA)
+
     def _dialog_up(self):
         return self.dialog is not None and time.perf_counter() >= self.dialog_at
 
@@ -227,12 +282,27 @@ class JigsawGame:
 
     def click(self, x, y, button):
         self._settle()
+        if self._invite_up():
+            # On top of everything: clicks on it go to it, Yes accepts
+            if 300 <= x <= 500 and 320 <= y <= 400:
+                if self._near(x, y, CONFIRM):
+                    if self.invite_shown:
+                        self.invites_accepted += 1
+                    else:
+                        self.invites_unseen_clicks += 1
+                    self.invite = None
+                return
         if button == "right":
             if self._holding() and self.dialog is None:
                 self.dialog = "discard"
                 self.dialog_at = time.perf_counter() + self._delay(self.dialog_delay)
             return
 
+        if self.reask and self.dialog == "open" and button == "left" \
+                and any(self._near(x, y, p, 20, 17) for p in self.slot_pos.values()):
+            self.dialog_at = time.perf_counter() + self._delay(self.dialog_delay)
+            self.reasked += 1
+            return
         if self.dialog is not None:
             if not self._dialog_up():
                 if self._near(x, y, CONFIRM):
@@ -334,13 +404,15 @@ class JigsawGame:
             cells = figure_cells(self.held)
             wc = max(c for c, _ in cells) + 1
             hc = max(r for _, r in cells) + 1
-            # As a real client: the piece is held at a fixed point (HOTSPOTS)
-            # and its top-left corner snaps to the nearest cell.
-            hx, hy = HOTSPOTS.get(self.held, (wc / 2.0, hc / 2.0))
-            col0 = int(round((x - gx) / self.cell - hx))
-            row0 = int(round((y - gy) / self.cell - hy))
+            # As a real client: the cell under the cursor, minus the grip,
+            # with the piece's box pushed back inside the board.
+            dc, dr = self.grips.get(self.held, (0, 0))
+            col0 = min(max(int((x - gx) // self.cell) - dc, 0), 6 - wc)
+            row0 = min(max(int((y - gy) // self.cell) - dr, 0), 4 - hc)
             target = [(col0 + c, row0 + r) for c, r in cells]
-            if any(not (0 <= c < 6 and 0 <= r < 4) or (c, r) in self.board for c, r in target):
+            if any((c, r) in self.board for c, r in target):
+                # "The piece does not fit there": nothing happens, the piece stays held.
+                self.refused.append((self.held, target))
                 self.errors.append(f"illegal placement of figure {self.held} at {target}")
                 return
             if self.place_dialog:
@@ -438,6 +510,16 @@ class JigsawGame:
             cv2.rectangle(frame, (300, 320), (500, 400), (70, 70, 70), -1)
             cv2.rectangle(frame, (CONFIRM[0] - 30, CONFIRM[1] - 12), (CONFIRM[0] + 30, CONFIRM[1] + 12),
                           (self.dialog_shade,) * 3, -1)
+            if self.dialog_text:
+                self._text(frame, self._TEXTS.get(self.dialog, ""), CONFIRM[1] - 40)
+        if self._invite_up():
+            cv2.rectangle(frame, (300, 320), (500, 400), (70, 70, 70), -1)
+            cv2.rectangle(frame, (CONFIRM[0] - 30, CONFIRM[1] - 12), (CONFIRM[0] + 30, CONFIRM[1] + 12),
+                          (self.dialog_shade,) * 3, -1)
+            self._text(frame, self.invite[0], CONFIRM[1] - 40)
+            self.invite_shown = True
+            cv2.rectangle(frame, (CONFIRM[0] + 50, CONFIRM[1] - 12), (CONFIRM[0] + 90, CONFIRM[1] + 12),
+                          (self.dialog_shade,) * 3, -1)      # its No
         if self._holding() and self.dialog != "place":
             # A real client stops drawing the piece while it asks where to place it
             self._paste(frame, self.piece_img[self.held], self.cursor)

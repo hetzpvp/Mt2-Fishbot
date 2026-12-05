@@ -624,6 +624,95 @@ class JigsawRealClientInputTests(unittest.TestCase):
         self.assertFalse(any(p for _, p in rig.pauses), rig.logs[-12:])
 
 
+class SlowDialogTests(unittest.TestCase):
+    """Chaos run 2026-12-04: "Open this box?" drawn 0.5-1.4 s after the
+    click (a slow client). The bot gave up at 1 s and the next crate click
+    closed the late dialog and asked again (the real client does), late
+    again; the dialog going away then looked like one coming, and its Yes
+    went onto nothing. 0 crates in 5 minutes."""
+
+    def test_late_crate_dialogs_still_open_crates(self):
+        game = JigsawGame(seed=47, dialog_delay=(0.5, 1.4), reask=True)
+        rig = Rig([game], {"jigsaw_dialog_wait_timeout": 0.3})
+        self.assertTrue(rig.run(lambda: game.placed + game.discarded >= 6, timeout=120), rig.logs[-12:])
+        self.assertEqual(game.errors, [])
+        self.assertFalse(any(p for _, p in rig.pauses), rig.logs[-12:])
+
+
+class ShortReadBoardTests(unittest.TestCase):
+    def test_board_finished_by_a_piece_not_expected_to(self):
+        """Chaos run 2026-12-04: the board was read with cells missing; the
+        piece was the last one, the board then read full (or already
+        cleared for the next one). That is a finished board."""
+        bot = Rig([JigsawGame()]).bots[0]
+        full = (1 << 24) - 1
+        before = 0b111111011100111000110011
+        for after, finished in ((full, True), (0, True), (before | 0b11001100, False), (None, False)):
+            bot._board_after_place = after
+            self.assertEqual(bot._board_finished_unexpectedly(before), finished, after)
+        bot._board_after_place = 0
+        self.assertFalse(bot._board_finished_unexpectedly(0b11))   # a nearly empty board read empty: no
+
+
+class ForeignDialogTests(unittest.TestCase):
+    """Someone else's question dialog (a party or guild invite) where the
+    jigsaw's dialogs show, with the same Yes: chaos run 2026-12-04, the
+    stale-dialog check confirmed a guild invite (the Yes missed it by a
+    pixel row only because that invite was 10 px taller). The bot knows its
+    own dialogs by their message line and never says Yes to another one."""
+
+    def test_own_dialogs_with_text_play_cleanly(self):
+        game = JigsawGame(seed=41, dialog_text=True, place_dialog=True)
+        rig = Rig([game])
+        def done():
+            # each dialog's text is known once its outcome showed it was the jigsaw's
+            return game.placed >= 6 and len(rig.bots[0]._own_texts) == 3
+        self.assertTrue(rig.run(done, timeout=90), (sorted(rig.bots[0]._own_texts), rig.logs[-12:]))
+        self.assertEqual(game.errors, [])
+        self.assertFalse(any(p for _, p in rig.pauses), rig.logs[-12:])
+        self.assertEqual(set(rig.bots[0]._own_texts), {"crate", "discard", "place"})
+
+    def test_invites_are_never_accepted(self):
+        # an invite every 0.7 s, open for 0.35 s: over crate, discard, place
+        # and result dialogs. Half the time covered, the bot may well stop
+        # and ask (an invite swallows the discard's right-click); it must
+        # never say Yes to one.
+        game = JigsawGame(seed=42, dialog_text=True, place_dialog=True, invites=(4.0, 0.7, 0.35))
+        rig = Rig([game])
+        rig.run(lambda: game.invites_shown >= 25 or any(p for _, p in rig.pauses), timeout=120)
+        self.assertGreaterEqual(game.invites_shown, 8, rig.logs[-12:])
+        self.assertEqual(game.invites_accepted, 0, "an invite was accepted")
+        self.assertGreaterEqual(game.placed + game.discarded, 3, rig.logs[-12:])
+        self.assertEqual(game.errors, [])
+
+    def test_occasional_invites_do_not_stop_the_bot(self):
+        # first one once the bot has seen its own dialogs (before that, an
+        # invite that comes up in place of the very first crate dialog
+        # cannot be told from it: a known limit, ~0.3 s once per kind and run)
+        game = JigsawGame(seed=45, dialog_text=True, place_dialog=True, invites=(5.0, 6.0, 1.5))
+        rig = Rig([game])
+        self.assertTrue(rig.run(lambda: game.placed >= 10 and game.invites_shown >= 3, timeout=120),
+                        rig.logs[-12:])
+        self.assertEqual(game.invites_accepted, 0, "an invite was accepted")
+        self.assertFalse(any(p for _, p in rig.pauses), rig.logs[-12:])
+
+    def test_invite_left_open_after_the_first_round(self):
+        # the invite comes once the bot knows its dialogs, and stays:
+        # waited for, then the player is asked
+        game = JigsawGame(seed=43, dialog_text=True, invites=(4.0, 10 ** 6, None))
+        rig = Rig([game], {"jigsaw_foreign_dialog_wait": 1.5})
+        self.assertTrue(rig.run(lambda: any(p for _, p in rig.pauses), timeout=60), rig.logs[-12:])
+        self.assertEqual(game.invites_accepted, 0, "the invite was accepted")
+        self.assertTrue(any("not the jigsaw's" in m for m in rig.logs), rig.logs[-12:])
+
+    def test_unknown_dialog_before_any_own_one_is_left_alone(self):
+        # open before the bot has seen a dialog of its own: not known to be one
+        game = JigsawGame(seed=44, dialog_text=True, invites=(0.0, 10 ** 6, None))
+        rig = Rig([game], {"jigsaw_foreign_dialog_wait": 1.0})
+        rig.run(lambda: any(p for _, p in rig.pauses), timeout=30)
+        self.assertEqual(game.invites_accepted, 0, "the invite was accepted")
+
+
 class TwoWindowRoundTests(unittest.TestCase):
     """Diag 20261122_093507 (two real clients): a crate click the game did
     not take was followed by a Yes on no dialog (the world behind the button
@@ -806,6 +895,25 @@ class ResultDialogTests(unittest.TestCase):
                                 timeout=60), rig.logs[-12:])
         self.assertLess(game.result_answered_after[0], 0.6)
 
+    def test_ok_point_saved_during_the_round_is_watched_not_searched(self):
+        # Rig run 20261204_155744 (4 windows): another window saved the OK
+        # point after this one had opened its crate, so there was no picture
+        # of that spot from before. The whole window was searched instead, a
+        # spot beside the dialog clicked, and saved for every window.
+        game = JigsawGame(pieces=[0] * 40, result_delay=0.5, result_button=(150, 520))
+        game.board = {(c, r) for c in range(6) for r in range(4)} - {(5, 3), (4, 3)}
+        game.cell_figure = {cell: 4 for cell in game.board}
+        rig = Rig([game], {"jigsaw_post_complete_wait": 0.3, "jigsaw_result_button_pos": [150, 520]})
+        bot = rig.bots[0]
+        bot._result_points = lambda: []           # nothing saved yet when the crates were opened
+        searched = []
+        real_pick = bot._pick_result_button
+        bot._pick_result_button = lambda *a: searched.append(1) or real_pick(*a)
+        self.assertTrue(rig.run(lambda: game.completed >= 1 and game.dialog is None and game.placed >= 4,
+                                timeout=60), rig.logs[-12:])
+        self.assertLess(game.result_answered_after[0], 0.6)
+        self.assertEqual(searched, [])
+
     def test_lost_ok_click_on_the_result_dialog_is_clicked_again(self):
         # Rig run 20261201_122507: the OK click at the saved point was not
         # taken; the next round clicked the crate dialog's Confirm point on
@@ -822,21 +930,22 @@ class ResultDialogTests(unittest.TestCase):
 
 
 class PlacementPointTests(unittest.TestCase):
-    """diag 20261122_010555: the red Z never fit ("the piece does not fit
-    there"). The game holds a piece at a fixed point and snaps its top-left
-    corner to the nearest cell; the click must put that corner well inside
-    its cell, not on a snapping boundary."""
+    """Where the bot clicks to place a piece. A client takes the cell under
+    the cursor, steps back by the cell the piece is gripped at, and pushes
+    the piece's box back inside the board. diag 20261122_010555: the red Z
+    never fit while the middle of its outline was clicked. Player video
+    2026-12-04: on a server that grips the line of 3 by its top row, the
+    line aimed at rows 0-2 landed on rows 1-3 ("does not fit"), every time."""
 
-    def test_every_placement_snaps_to_its_cells_with_margin(self):
+    BOUNDS = (30, 41, 194, 125)          # a real client's grid
+
+    def _points(self):
         from jigsaw_solver.jigsaw import Jigsaw
-        from minigame_sim.jigsaw_game import HOTSPOTS
         game = JigsawGame()
         rig = Rig([game])
         bot = rig.bots[0]
-        bounds = (30, 41, 194, 125)          # a real client's grid
         grid = bot.detector.detect_grid(game.render())
-        grid = grid.__class__(True, bounds, grid.cell_centers, 0, 1.0)
-        cw, ch = bounds[2] / 6.0, bounds[3] / 4.0
+        grid = grid.__class__(True, self.BOUNDS, grid.cell_centers, 0, 1.0)
         for name, spec in bot.pieces.items():
             if spec.figure_index is None:
                 continue
@@ -845,13 +954,94 @@ class PlacementPointTests(unittest.TestCase):
                 if x > spec.max_offset[0] or y > spec.max_offset[1]:
                     continue
                 cells = bot._cells_for_action(action, spec)
-                point = bot._target_for_action(grid, action, spec)
-                hx, hy = HOTSPOTS[spec.figure_index]
-                col = (point[0] - bounds[0]) / cw - hx
-                row = (point[1] - bounds[1]) / ch - hy
-                want_col, want_row = min(c % 6 for c in cells), min(c // 6 for c in cells)
-                self.assertLess(abs(col - want_col), 0.2, (name, action, point))
-                self.assertLess(abs(row - want_row), 0.2, (name, action, point))
+                yield name, spec, action, cells, bot._target_for_action(grid, action, spec)
+
+    def _landing(self, point, size, grip):
+        gx, gy, gw, gh = self.BOUNDS
+        cw, ch = gw / 6.0, gh / 4.0
+        col, row = (point[0] - gx) / cw, (point[1] - gy) / ch
+        # well inside its cell, never on a border the clients split differently
+        self.assertGreater(min(col % 1, 1 - col % 1), 0.2, point)
+        self.assertGreater(min(row % 1, 1 - row % 1), 0.2, point)
+        return (min(max(int(col) - grip[0], 0), 6 - size[0]), min(max(int(row) - grip[1], 0), 4 - size[1]))
+
+    def test_every_placement_lands_on_its_cells_on_a_reference_client(self):
+        from minigame_sim.jigsaw_game import REFERENCE_GRIPS
+        for name, spec, action, cells, point in self._points():
+            size = JigsawBot._size_of(cells)
+            want = (min(c % 6 for c in cells), min(c // 6 for c in cells))
+            grip = REFERENCE_GRIPS.get(spec.figure_index, (0, 0))
+            self.assertEqual(self._landing(point, size, grip), want, (name, action, point))
+
+    def test_placements_against_an_edge_land_right_with_any_grip(self):
+        for name, spec, action, cells, point in self._points():
+            size = JigsawBot._size_of(cells)
+            want = (min(c % 6 for c in cells), min(c // 6 for c in cells))
+            for grip_col in range(size[0]):
+                for grip_row in range(size[1]):
+                    got = self._landing(point, size, (grip_col, grip_row))
+                    if want[1] == 0 or want[1] + size[1] == 4:
+                        self.assertEqual(got[1], want[1], (name, action, (grip_col, grip_row)))
+                    if want[0] == 0 or (want[0] + size[0] == 6 and size[0] < 3):
+                        self.assertEqual(got[0], want[0], (name, action, (grip_col, grip_row)))
+
+    def test_line_of_3_always_lands_whatever_the_grip(self):
+        for name, spec, action, cells, point in self._points():
+            if JigsawBot._size_of(cells) != (1, 3):
+                continue
+            want = (cells[0] % 6, min(c // 6 for c in cells))
+            for grip_row in range(3):
+                self.assertEqual(self._landing(point, (1, 3), (0, grip_row)), want, (action, grip_row))
+
+
+class ServerGripTests(unittest.TestCase):
+    """Servers that grip pieces by their top-left cell (player video 2026-12-04)."""
+
+    FULL = {(c, r) for c in range(6) for r in range(4)}
+
+    def _run(self, game):
+        game.cell_figure = {cell: 0 for cell in game.board}
+        rig = Rig([game])
+        self.assertTrue(rig.run(lambda: game.completed >= 1 and game.dialog is None, timeout=60),
+                        rig.logs[-15:])
+        return rig
+
+    def test_line_of_3_in_the_top_rows(self):
+        from minigame_sim.jigsaw_game import TOP_LEFT_GRIPS
+        for grips in (None, TOP_LEFT_GRIPS):
+            with self.subTest(grips=grips):
+                game = JigsawGame(pieces=[1] + [0] * 10, grips=grips)
+                game.board = self.FULL - {(4, 0), (4, 1), (4, 2)}     # the video's board
+                self._run(game)
+                self.assertEqual(game.refused, [])
+                self.assertEqual(game.discarded, 0)
+
+    def test_line_of_3_in_the_bottom_rows(self):
+        from minigame_sim.jigsaw_game import TOP_LEFT_GRIPS
+        for grips in (None, TOP_LEFT_GRIPS):
+            with self.subTest(grips=grips):
+                game = JigsawGame(pieces=[1] + [0] * 10, grips=grips)
+                game.board = self.FULL - {(2, 1), (2, 2), (2, 3)}
+                self._run(game)
+                self.assertEqual(game.refused, [])
+                self.assertEqual(game.discarded, 0)
+
+    def test_z_in_a_middle_column_is_placed_with_the_other_grip(self):
+        from minigame_sim.jigsaw_game import TOP_LEFT_GRIPS
+        game = JigsawGame(pieces=[5] + [0] * 10, grips=TOP_LEFT_GRIPS)
+        game.board = self.FULL - {(1, 0), (2, 0), (2, 1), (3, 1), (5, 3)}   # not the last piece
+        rig = self._run(game)
+        self.assertEqual(len(game.refused), 2)          # the click and its lost-click retry, gripped by the middle
+        self.assertEqual(game.discarded, 0)
+        self.assertEqual(rig.bots[0]._landing_correction.get((3, 2)), (1, 0))
+
+    def test_z_on_a_reference_client_needs_no_second_try(self):
+        game = JigsawGame(pieces=[5] + [0] * 10)
+        game.board = self.FULL - {(1, 0), (2, 0), (2, 1), (3, 1), (5, 3)}   # not the last piece
+        rig = self._run(game)
+        self.assertEqual(game.refused, [])
+        self.assertEqual(rig.bots[0]._landing_correction, {})
+        self.assertIn((3, 2), rig.bots[0]._grip_proven)
 
 
 class CrateSlotLayoutTests(unittest.TestCase):

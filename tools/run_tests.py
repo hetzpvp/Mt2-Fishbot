@@ -20,6 +20,13 @@ Runs the test suites, the same way on Windows, Linux and in CI.
     python tools/run_tests.py --viewer     record every test for the test viewer
                                            (screens, bot inputs, assertions;
                                            python tools/testviewer shows them).
+    python tools/run_tests.py --chaos      only the chaos tests: the real-client
+                                           tests on laggy, unreliable clients and
+                                           servers (tests/realclient/test_chaos_*,
+                                           ~20 min, random: every run differs).
+                                           --chaos-rounds N repeats them N times
+                                           with new seeds; FISHBOT_CHAOS_SEED=S
+                                           repeats one run's seed.
 
 Real-client tests (tests/realclient, Linux, on by default): the bot against
 real Metin2 clients of the local test rig (metin2-local-server: two server
@@ -57,7 +64,7 @@ import sys
 import time
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-_FLAGS = ("--os", "--live", "--xvfb", "--serial", "--no-real", "--viewer")
+_FLAGS = ("--os", "--live", "--xvfb", "--serial", "--no-real", "--viewer", "--chaos")
 _PHASE = "FISHBOT_TESTVIEWER_PHASE"     # which pytest process a recorded test ran in
 
 
@@ -112,6 +119,8 @@ class VirtualDisplay:
 
 
 def main(argv) -> int:
+    if "--chaos" in argv:
+        return _main_chaos(argv)
     live = "--live" in argv
     os_tests = live or "--os" in argv
     xvfb = "--xvfb" in argv
@@ -191,14 +200,59 @@ def main(argv) -> int:
     return 0
 
 
-def _realclient_modules() -> dict:
+def _main_chaos(argv) -> int:
+    """--chaos: only the chaos real-client modules, --chaos-rounds N times."""
+    rounds, rest, i = 1, [], 0
+    while i < len(argv):
+        a = argv[i]
+        if a == "--chaos-rounds":
+            rounds = int(argv[i + 1])
+            i += 2
+            continue
+        if a.startswith("--chaos-rounds="):
+            rounds = int(a.split("=", 1)[1])
+        elif a not in _FLAGS:
+            rest.append(a)
+        i += 1
+    if not sys.platform.startswith("linux"):
+        sys.exit("--chaos needs the Linux test rig")
+    modules = _realclient_modules(chaos=True)
+    if not modules:
+        sys.exit("no chaos modules in tests/realclient")
+    failed = []
+    for r in range(rounds):
+        seed = os.environ.get("FISHBOT_CHAOS_SEED") if rounds == 1 else None
+        seed = seed or str(int(time.time() * 1000) % 1_000_000)
+        stamp = time.strftime("%Y%m%d_%H%M%S") + "_chaos"
+        print(f"\n===== chaos tests, round {r + 1}/{rounds}: seed {seed} "
+              f"(FISHBOT_CHAOS_SEED={seed} repeats it) =====", flush=True)
+        env = dict(os.environ, FISHBOT_REALCLIENT="1", FISHBOT_REALCLIENT_CHAOS="1",
+                   FISHBOT_CHAOS_SEED=seed, FISHBOT_REALCLIENT_STAMP=stamp)
+        code = _run_per_instance({inst: [*files, *rest] for inst, files in modules.items()}, env,
+                                 parallel=bool(_parallel_args(argv)))
+        print(f"round {r + 1}: {'passed' if code in (0, 5) else 'FAILED'} "
+              f"(runs in ~/.local/share/fishbot-realclient/runs/{stamp}, chaos_summary.jsonl there)", flush=True)
+        if code not in (0, 5):
+            failed.append(f"round {r + 1} (seed {seed})")
+    print()
+    if failed:
+        print("FAILED: " + ", ".join(failed))
+        return 1
+    print("Chaos tests passed.")
+    return 0
+
+
+def _realclient_modules(chaos: bool = False) -> dict:
     """{instance: [test files]} from each module's INSTANCE = "...".
-    Files without one (helpers) are left out."""
+    Files without one (helpers) are left out. The chaos modules
+    (test_chaos_*) only with chaos=True, and then only them."""
     import re
     out = {}
     folder = os.path.join(ROOT, "tests", "realclient")
     for name in sorted(os.listdir(folder)):
         if not (name.startswith("test_") and name.endswith(".py")):
+            continue
+        if name.startswith("test_chaos_") != chaos:
             continue
         with open(os.path.join(folder, name), encoding="utf-8") as f:
             m = re.search(r'^INSTANCE\s*=\s*["\'](\w+)["\']', f.read(), re.M)

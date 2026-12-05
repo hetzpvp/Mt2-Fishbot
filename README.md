@@ -1,11 +1,11 @@
-# MT2 Fishing Bot — v2.0.6
+# MT2 Fishing Bot — v2.0.7
 
 Free fishing-minigame bot for Metin2. No subscriptions, no licenses.
 **Built for educational and learning purposes only.**
 
-[Video tutorial](https://youtu.be/M0THxnio894) · [Download v2.0.6](https://github.com/hetzpvp/Mt2-Fishbot/releases/latest) · [Discord server support](https://discord.gg/vZaHCRFqW7)
+[Video tutorial](https://youtu.be/M0THxnio894) · [Download v2.0.7](https://github.com/hetzpvp/Mt2-Fishbot/releases/latest) · [Discord server support](https://discord.gg/vZaHCRFqW7)
 
-**Download v2.0.6:** [Windows .exe](https://github.com/hetzpvp/Mt2-Fishbot/releases/download/Mt2-Fishbot-v2.0.6/Fishing-Puzzle-Player-v2.0.6-windows.exe) · [Linux binary](https://github.com/hetzpvp/Mt2-Fishbot/releases/download/Mt2-Fishbot-v2.0.6/Fishing-Puzzle-Player-v2.0.6-linux.tar.gz) · [All releases](https://github.com/hetzpvp/Mt2-Fishbot/releases)
+**Download v2.0.7:** [Windows .exe](https://github.com/hetzpvp/Mt2-Fishbot/releases/download/Mt2-Fishbot-v2.0.7/Fishing-Puzzle-Player-v2.0.7-windows.exe) · [Linux binary](https://github.com/hetzpvp/Mt2-Fishbot/releases/download/Mt2-Fishbot-v2.0.7/Fishing-Puzzle-Player-v2.0.7-linux.tar.gz) · [All releases](https://github.com/hetzpvp/Mt2-Fishbot/releases)
 
 ![GUI](docs/gui_demo.png)
 
@@ -76,6 +76,7 @@ It contains what the bot did, what it saw (screenshots of the game window only, 
 
 ## Version history
 
+- **2.0.7** — Jigsaw places the blue line and red Z on more servers and never answers invites, classic fishing ignores emotes and chat lines and sees bites at any zoom and on snow, display scaling and HDR fixes
 - **2.0.6** — Classic fishing sees the bite on more servers (bite bubble found by its shape), fewer false bites, tab and pause fixes, jigsaw aim learning
 - **2.0.5** — Mostly jigsaw fixes: puzzle window found by itself, much faster with several windows, placement and result dialogs; pause and drop fixes
 - **2.0.4** — Jigsaw grid setup fixed on 1080p and larger screens

@@ -37,6 +37,20 @@ def worms(n: int, keys=(1, 2, 3, 4)) -> list:
     return [{"vnum": WORM, "count": n, "hotkey": k} for k in keys]
 _STAMP = os.environ.get("FISHBOT_REALCLIENT_STAMP") or time.strftime("%Y%m%d_%H%M%S")
 
+# Chaos runs (tests/realclient/test_chaos_*.py): one seed per test run, from
+# FISHBOT_CHAOS_SEED (to repeat a run) or new every run (every run differs).
+# It drives the clients' random choices (late windows, stalls, foreign
+# dialogs, ...); the server's refusals and the network's lag spikes are
+# random on their own, so a repeat is close, not identical.
+CHAOS_SEED = int(os.environ.get("FISHBOT_CHAOS_SEED") or (int(time.time() * 1000) % 1_000_000))
+
+
+def module_seed(name: str) -> int:
+    h = 0
+    for c in name:
+        h = (h * 131 + ord(c)) % 1_000_003
+    return (CHAOS_SEED * 7919 + h) % 2_000_000_000
+
 
 def run_dir(name: str) -> str:
     d = os.path.join(RUNS, _STAMP, name)
@@ -48,8 +62,12 @@ class Outcome:
     """What one module's session produced: per account the bot result and
     the character's final state, plus where the files are."""
 
-    def __init__(self, folder, results, final, applied, error=None, thread_errors=(), logged_errors=()):
+    def __init__(self, folder, results, final, applied, error=None, thread_errors=(), logged_errors=(),
+                 chaos=None, net_spikes=(), seed=None):
         self.folder = folder
+        self.chaos = chaos or {}                    # {account: [chaos events of that client]}
+        self.net_spikes = list(net_spikes)          # lag spikes of the network profile
+        self.seed = seed
         self.thread_errors = list(thread_errors)    # uncaught exceptions in any thread
         self.logged_errors = list(logged_errors)    # exceptions the bots caught (diag.exc)
         self.results = results          # {account: BotResult}
@@ -70,9 +88,14 @@ class Outcome:
     def total(self, account, vnum) -> int:
         return int(self.char(account).get("totals", {}).get(str(vnum), 0))
 
+    def events(self, account, kind=None) -> list:
+        evs = self.chaos.get(account, [])
+        return [e for e in evs if kind is None or e.get("ev") == kind]
+
     def where(self, account) -> str:
         r = self.results.get(account)
-        return f"\n--- bot on {account}:\n{r.log() if r else '(no bot)'}\nfiles: {self.folder}"
+        seed = f"\nchaos seed {self.seed} (FISHBOT_CHAOS_SEED={CHAOS_SEED} repeats the run)" if self.seed is not None else ""
+        return f"\n--- bot on {account}:\n{r.log() if r else '(no bot)'}\nfiles: {self.folder}{seed}"
 
 
 def run_session(rig_session, name, scenario, bots, timeout, until=None, during=None,
@@ -83,6 +106,10 @@ def run_session(rig_session, name, scenario, bots, timeout, until=None, during=N
     from botrun import BotRun
     folder = run_dir(name)
     results, final, applied = {}, {}, {}
+    chaotic = is_chaotic(scenario)
+    if chaotic and scenario.get("chaos_seed") is None:
+        scenario = dict(scenario, chaos_seed=module_seed(name))
+    started = time.time()
     try:
         res = rig_session.up(scenario)
         applied = {a["account"]: a for a in res.get("applied") or []}
@@ -107,14 +134,53 @@ def run_session(rig_session, name, scenario, bots, timeout, until=None, during=N
             rig_session.screenshot(acc, os.path.join(folder, f"end_{acc}.png"))
         with open(os.path.join(folder, "bots.txt"), "w") as f:
             f.write(run.report())
+        spikes = rig_session.net_log(started) if chaotic else []
         final = rig_session.finish({a: x.get("pid") for a, x in applied.items()})
         with open(os.path.join(folder, "final.json"), "w") as f:
             json.dump({"applied": applied, "final": final}, f, indent=1)
+        chaos = {}
+        if chaotic:
+            chaos = {acc: rig_session.chaos_log(acc) for acc in applied}
+            _write_chaos_files(folder, name, scenario, chaos, spikes, results, final, applied)
         return Outcome(folder, results, final, applied,
-                       thread_errors=run.thread_errors, logged_errors=run.logged_errors)
+                       thread_errors=run.thread_errors, logged_errors=run.logged_errors,
+                       chaos=chaos, net_spikes=spikes, seed=scenario.get("chaos_seed"))
     except Exception as e:
         try:
             rig_session.finish()
         except Exception:
             pass
         return Outcome(folder, results, final, applied, error=f"{type(e).__name__}: {e}")
+
+
+def is_chaotic(scenario: dict) -> bool:
+    """Network lag, server chaos flags or client chaos in the scenario."""
+    if scenario.get("network") or (scenario.get("server") or {}).get("chaos"):
+        return True
+    if (scenario.get("defaults") or {}).get("chaos"):
+        return True
+    return any(isinstance(c, dict) and c.get("chaos") for c in scenario.get("clients") or [])
+
+
+def _write_chaos_files(folder, name, scenario, chaos, spikes, results, final, applied):
+    """Per client chaos log + one summary line per client in the run's
+    chaos_summary.jsonl (compare rounds and seeds)."""
+    for acc, evs in chaos.items():
+        with open(os.path.join(folder, f"chaos_{acc}.jsonl"), "w") as f:
+            for e in evs:
+                f.write(json.dumps(e) + "\n")
+    with open(os.path.join(folder, "chaos.json"), "w") as f:
+        json.dump({"seed": scenario.get("chaos_seed"), "run_seed": CHAOS_SEED,
+                   "network": scenario.get("network"), "server": scenario.get("server"),
+                   "net_spikes": spikes}, f, indent=1)
+    summary = os.path.join(RUNS, _STAMP, "chaos_summary.jsonl")
+    with open(summary, "a") as f:
+        for acc, r in results.items():
+            counts = {}
+            for e in chaos.get(acc, []):
+                counts[e.get("ev")] = counts.get(e.get("ev"), 0) + 1
+            span = (r.statuses[-1][0] - r.statuses[0][0]) if len(r.statuses) > 1 else 0
+            f.write(json.dumps({"module": name, "account": acc, "seed": scenario.get("chaos_seed"),
+                                "kind": r.kind, "games": r.games, "crates": r.crates, "boards": r.boards,
+                                "stop": r.stop_reason, "paused": r.paused, "seconds": round(span),
+                                "events": counts, "spikes": len(spikes)}) + "\n")

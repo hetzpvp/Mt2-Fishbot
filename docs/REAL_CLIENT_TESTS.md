@@ -120,6 +120,47 @@ Every module also asserts **no uncaught thread exception and no logged exception
   Goldfish swap at hue +-15-20 degrees, Snake head -> Lotusfish (dead) under a 3x3 blur, and
   icons are matched at 1.0x only (rescaled inventories read as nothing or as other items).
 
+## Chaos tests: laggy, strict, slow and busy (2026-12-04)
+
+`tests/realclient/test_chaos_*.py` run the bots against the same real clients and servers made
+unreliable at random, the way a busy remote server and a slow PC are. They are **not** part of the
+normal run (long, and random by design):
+
+```bash
+.venv/bin/python tools/run_tests.py --chaos                    # one round, a new seed (~20 min)
+.venv/bin/python tools/run_tests.py --chaos --chaos-rounds 3   # three rounds, three seeds
+FISHBOT_CHAOS_SEED=123456 .venv/bin/python tools/run_tests.py --chaos   # repeat a round's seed
+```
+
+Three layers, set per scenario by the rig (metin2-local-server `docs/TESTRIG.md`, "Chaos"):
+
+| Layer | Where | What |
+|---|---|---|
+| network | dummynet in the server VM, per instance | delay, jitter, loss, lag spikes between clients and server |
+| server | event flags read by the patched game core (`test_chaos.h`), per instance | item use / drop / move and jigsaw actions refused at random or as "too fast", fishing packets lost, classic bite window, best reel moment moved |
+| client | `root/testchaos.py` in both clients, per client, seeded | late / missing / lingering / moved minigame window, faster fish, late clicks, late inventory redraws, late and moved dialogs, low FPS and frame stalls, foreign party / guild invites and notices, emotes and chat over the head |
+
+| Module | Instance | Profile | Clients |
+|---|---|---|---|
+| `test_chaos_fish_lag.py` | fish | laggy line | lag only · slow PC · minigame differs every game · busy screen while dropping every fish |
+| `test_chaos_fish_server.py` | fish | strict server (15 % refused, 700 ms cooldown, 8 % fishing packets lost) | plain · drops · F-key bait · 2 worms → `bait_depleted` |
+| `test_chaos_jigsaw.py` | fish | laggy line + 10 % refused, 400 ms cooldown | lag only · late / moved dialogs and late answers · slow PC · foreign invites |
+| `test_chaos_classic.py` | classic | laggy line, bites after 2-15 s | lag only · slow PC · emotes and chat over the head · busy screen while dropping |
+| `test_chaos_classic_server.py` | classic | bites 1-50 s, best reel moment 0.8 s later, 10 % packets lost, 10 % refused, 600 ms cooldown | plain · drops · F-key bait · 2 worms → `bait_depleted` |
+
+The pass rule: the bot keeps working (a floor of games / crates), or stops or pauses cleanly; a
+**wrong action** is the failure that must never happen. Checked for every client: no foreign invite
+accepted (the client logs every answer), valuables it doesn't know kept (`chaos_common.MARKERS`:
+Blessing Scrolls and potions on page I — a missing one means a stray click or drag dropped it), no
+catch claimed without bait used, no exception. Every client also checks that its chaos really
+happened (else the test proves nothing).
+
+Per run: `runs/<stamp>_chaos/<module>/chaos_<account>.jsonl` (the client's chaos events),
+`chaos.json` (seed, network and server profile, lag spikes), and `runs/<stamp>_chaos/chaos_summary.jsonl`
+(one line per client: games, crates, stop reason, chaos event counts) to compare rounds. A failure
+message names the seed. The client side repeats with the seed; the server's refusals and the lag
+spikes are random on their own, so a repeat is close, not identical.
+
 ## Writing a new case
 
 1. Explore first: add the scenario to `CASES` in `tools/realclient/explore.py` and run

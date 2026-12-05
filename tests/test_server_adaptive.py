@@ -113,23 +113,45 @@ class JigsawAdaptiveTests(unittest.TestCase):
         self.assertEqual(sorted(cells), [1, 2, 8, 9])
         self.assertEqual(cells_mask(cells), self.z.mask >> action)
 
-    def test_z_aim_unchanged_until_a_shift_repeats(self):
+    def test_z_one_column_right_corrects_the_aim_at_once(self):
+        # The other grip (by the left column) puts it exactly there: no second
+        # board-spoiling landing is waited for (rig run 20261204_161959).
         action = Jigsaw.offset_to_action((1, 0))
         aimed = self.bot._target_for_action(self.grid, action, self.z)
         self.assertEqual(aimed, (round((1 + 1.25) * 32), 16))
         expected = cells_mask([1, 2, 8, 9])
         landed = cells_mask([2, 3, 9, 10])      # one column right
         self.bot._note_landing_shift(0, expected, landed)
-        self.assertEqual(self.bot._target_for_action(self.grid, action, self.z), aimed)
-        self.bot._note_landing_shift(0, expected, landed)
         corrected = self.bot._target_for_action(self.grid, action, self.z)
         self.assertEqual(corrected, (round((1 + 0.5) * 32), 16))   # middle of the main cell
 
-    def test_exact_landing_resets_the_count(self):
+    def test_z_aim_proven_right_waits_for_a_repeat(self):
+        self.bot._grip_proven.add((3, 2))
+        action = Jigsaw.offset_to_action((1, 0))
+        aimed = self.bot._target_for_action(self.grid, action, self.z)
         expected = cells_mask([1, 2, 8, 9])
-        self.bot._note_landing_shift(0, expected, cells_mask([2, 3, 9, 10]))
+        landed = cells_mask([2, 3, 9, 10])
+        self.bot._note_landing_shift(0, expected, landed)
+        self.assertEqual(self.bot._target_for_action(self.grid, action, self.z), aimed)
+        self.bot._note_landing_shift(0, expected, landed)
+        self.assertNotEqual(self.bot._target_for_action(self.grid, action, self.z), aimed)
+
+    def test_other_shapes_wait_for_a_repeated_shift(self):
+        square = self.bot.pieces["figure_4"]
+        action = Jigsaw.offset_to_action((1, 1))
+        aimed = self.bot._target_for_action(self.grid, action, square)
+        expected = cells_mask([7, 8, 13, 14])
+        landed = cells_mask([8, 9, 14, 15])
+        self.bot._note_landing_shift(0, expected, landed)
+        self.assertEqual(self.bot._target_for_action(self.grid, action, square), aimed)
+        self.bot._note_landing_shift(0, expected, landed)
+        self.assertNotEqual(self.bot._target_for_action(self.grid, action, square), aimed)
+
+    def test_exact_landing_resets_the_count(self):
+        expected = cells_mask([7, 8, 13, 14])            # a 2x2 piece: counted, not corrected at once
+        self.bot._note_landing_shift(0, expected, cells_mask([8, 9, 14, 15]))
         self.bot._note_exact_landing(0, expected)
-        self.bot._note_landing_shift(0, expected, cells_mask([2, 3, 9, 10]))
+        self.bot._note_landing_shift(0, expected, cells_mask([8, 9, 14, 15]))
         self.assertEqual(self.bot._landing_correction, {})
 
     def test_unrelated_changes_teach_nothing(self):

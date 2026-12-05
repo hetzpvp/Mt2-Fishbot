@@ -88,7 +88,7 @@ def game_key(name: str):
 from window_manager import WindowManager, GameRegion
 from fish_detector import FishDetector, DetectionProfile, WindowLearner, abs_diff_max
 from fish_detector import RING_RED, RING_WHITE, ring_color
-from bite_bubble import AppearWatch, StillShape, find_bite_bubble
+from bite_bubble import AppearWatch, StillShape, find_bite_bubble, other_emote
 from humanize import Humanizer
 from input_backend import create_keyboard_controller, create_mouse_backend
 import screen_capture
@@ -444,6 +444,9 @@ class FishingBot:
         self._pending_bounds = None       # panel bounds awaiting a confirming frame
         self._longest_bite = 0.0          # longest cast->minigame delay seen (s)
         self._longest_classic_bite = 0.0  # longest cast->bite icon delay seen (classic, s)
+        self._other_emotes = 0            # bubbles that held another emoticon than the bite (classic)
+        self._cast_hold_learned = 0.0     # cast key hold raised after casts that brought nothing
+        self._sent_cast_time = None       # perf_counter of the last cast really sent
         # Timing of the last game whose catch is not judged yet: (kind, seconds)
         self._catch_timing: Optional[Tuple[str, float]] = None
         self._classic_seen_at: Optional[float] = None   # when the last classic bite icon was captured
@@ -548,6 +551,8 @@ class FishingBot:
         self._tab_click_spot = {}         # tab point -> a spot beside it that switches the page (label swallows clicks)
         self._fill_page_pending = False   # armor quick skip left another page on screen
         self._drop_failures = 0           # drops in a row that failed at a dialog step
+        self._clear_view = None           # gray window with no dialog over it (start, before a drop that worked)
+        self._drop_start_view = None      # gray window when the last drop began
         self._direct_yes_no_items = set() # last drop of this item was yes / no, with no Drop / Sell step
         # The held-item probe saw an item that a drop dialog then proved was
         # on the cursor: from then on its "nothing held" is trusted too.
@@ -2123,9 +2128,54 @@ class FishingBot:
                 f"none was recognized, so Automatic Fish Handling does nothing on this client. Turn it off to "
                 f"fish without it, or turn on diagnostics and send the zip so the item pictures can be added.")
 
+    def _gray_window(self) -> Optional[np.ndarray]:
+        try:
+            frame = self.capture_full_window()
+            if frame is None or not self._last_frame_usable:
+                return None
+            return cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY) if frame.ndim == 3 else frame
+        except Exception:
+            diag.exc("window grab", tag=self.diag_tag)
+            return None
+
+    def _window_in_the_way(self) -> Optional[tuple]:
+        """A dialog (a party or guild invite, a notice) over the middle of
+        the game that was not there when nothing was in the way: the panel's
+        rect, or None. Chaos run 2026-12-04: three drops in 3.5 minutes each
+        ran into an invite or a notice over the drop dialog's place, and the
+        bot stopped as if Confirm were set wrong."""
+        if self._clear_view is None:
+            return None
+        prev = self._gray_window()
+        time.sleep(0.12)
+        now = self._gray_window()
+        if now is None or prev is None or now.shape != self._clear_view.shape:
+            return None
+        h, w = now.shape[:2]
+        for rect, _buttons in dialog_watch.find_dialogs(self._clear_view, now, prev):
+            x, y, rw, rh = rect
+            if x < w * 0.7 and x + rw > w * 0.3 and y < h * 0.7 and y + rh > h * 0.3:
+                return rect
+        return None
+
     def _drop_failed(self, hint: str) -> None:
         """A drop failed at a dialog step. Once is a window in the way;
-        several in a row is a Drop / Sell or Confirm point that is wrong."""
+        several in a row is a Drop / Sell or Confirm point that is wrong.
+        A window seen in the way does not count."""
+        try:
+            in_the_way = self._window_in_the_way()
+        except Exception:
+            diag.exc("window in the way check", tag=self.diag_tag)
+            in_the_way = None
+        if in_the_way is not None:
+            diag.first("drop_window_in_the_way", self.capture_full_window(), tag=self.diag_tag,
+                       note=f"panel {in_the_way}")
+            diag.log("DECISION", f"drop failed ({hint}) with a dialog over the middle of the game at "
+                                 f"{in_the_way} (an invite or a notice?): not counted "
+                                 f"({self._drop_failures} in a row)", tag=self.diag_tag)
+            self._log("A window (an invite or a notice?) covers the middle of the game; the fish stays "
+                      "in the inventory")
+            return
         self._drop_failures += 1
         diag.log("DECISION", f"drop failed ({hint}): {self._drop_failures} in a row", tag=self.diag_tag)
         if self._drop_failures >= self._DROP_FAILURE_LIMIT and self.running:
@@ -3078,6 +3128,7 @@ class FishingBot:
                 return
             self._mark_occupied(inv_x, inv_y)
 
+        self._drop_start_view = self._gray_window()
         try:
             self._drop_steps(fish_name, inv_x, inv_y, slot_screen, ground_screen, win_left, win_top,
                              drop_pt, confirm_pt, base_drop, base_confirm, timeout, keep_going, grab,
@@ -3321,6 +3372,8 @@ class FishingBot:
             self._drop_failed("the dialog was still open after the Confirm click. Check Confirm.")
         else:
             self._drop_failures = 0
+            if self._drop_start_view is not None:
+                self._clear_view = self._drop_start_view   # nothing was in the way then
             # The whole drop happened: what was seen at the button points
             # really was the dialog. Later drops then need that look, not
             # just any change (moving scenery changes the patch too).
@@ -4171,7 +4224,7 @@ class FishingBot:
                         self.on_status_update(f"[W{self.bot_id+1}] Pressed key {bait_key}")
                     self.human.sleep(self._t_interkey)
 
-                self.human.tap_key(game_key(self.config.get('cast_key', 'space')), hold=self._t_key_hold)
+                self.human.tap_key(game_key(self.config.get('cast_key', 'space')), hold=self._cast_hold())
                 if self.on_status_update:
                     self.on_status_update(f"[W{self.bot_id+1}] Cast fishing line")
             except Exception as e:
@@ -4402,7 +4455,7 @@ class FishingBot:
         if not self._goto_page(page_pos):
             self._fill_page_pending = True   # try again before the next read
 
-    def press_key(self, key: str, description: str = "") -> bool:
+    def press_key(self, key: str, description: str = "", hold: Optional[float] = None) -> bool:
         """Presses a keyboard key using pynput. Uses input lock for thread safety.
         Returns True when the key was sent: False when there is no keyboard,
         the bot stopped, the window could not be focused or the press failed."""
@@ -4415,7 +4468,7 @@ class FishingBot:
                     return False
                 self.human.sleep(self._t_key_set)
 
-                self.human.tap_key(game_key(key), hold=self._t_key_hold)
+                self.human.tap_key(game_key(key), hold=self._t_key_hold if hold is None else hold)
 
                 if description and self.on_status_update:
                     self.on_status_update(f"[W{self.bot_id+1}] {description}")
@@ -4438,7 +4491,12 @@ class FishingBot:
         key = self.config.get('cast_key', 'space')
         deadline = time.perf_counter() + self._REEL_RETRY_SECONDS
         while True:
-            if self.press_key(key, "Reel in fish"):
+            # The reel is the cast key again, a key state the game reads once
+            # a frame: held like the cast. A 25 ms tap was lost on a slow
+            # client (chaos run 2026-12-04, 12-20 FPS with stalls): the line
+            # stayed out, the bot counted a catch, and the next "cast" only
+            # reeled that line in, so every cast after a catch failed.
+            if self.press_key(key, "Reel in fish", hold=self._cast_hold()):
                 return True
             if not self.running or not self.keyboard_controller or time.perf_counter() >= deadline:
                 return False
@@ -5798,6 +5856,9 @@ class FishingBot:
                     # bite_bubble.py). The pictures below stay for captures
                     # without colour and blurred ones.
                     bubble = still_shape.feed(find_bite_bubble(frame, win_w, win_h, crop_left), seen_at)
+                    if bubble is not None and self._other_emote(frame, bubble, "bubble shape", lp):
+                        time.sleep(0.02)
+                        continue
                     if bubble is not None:
                         lp.count("bubble_shape")
                         lp.frame(best=1.0, scale=None, scales=0, accept=ACCEPT_THRESHOLD,
@@ -5812,6 +5873,11 @@ class FishingBot:
                         return self._classic_bite_seen(seen_at, start_time, None, 1.0)
 
                     appeared = appear_watch.feed(frame, win_w, win_h, crop_left, now=seen_at)
+                    if appeared is not None and (self._other_emote(frame, appeared, "bubble appeared", lp)
+                                                 or self._grown_into_other_emote(appeared, crop_left, crop_w,
+                                                                                 win_h, seen_at, lp)):
+                        time.sleep(0.02)
+                        continue
                     if appeared is not None:
                         lp.count("bubble_appeared")
                         lp.frame(best=1.0, scale=None, scales=0, accept=ACCEPT_THRESHOLD,
@@ -5862,6 +5928,11 @@ class FishingBot:
                                 diag.first("classic_empty_bubble", frame, tag=self.diag_tag,
                                            note=f"score {max_val:.3f} scale {scale} at ({bx},{by}): not a bubble with the icon")
                                 max_val = min(max_val, ACCEPT_THRESHOLD - 0.01)
+                        if max_val >= ACCEPT_THRESHOLD:
+                            bx, by = max_loc
+                            box = {"x": bx, "y": by, "w": new_w, "h": new_h}
+                            if self._other_emote(frame, box, f"picture {max_val:.2f} at {scale}x", lp):
+                                max_val = min(max_val, ACCEPT_THRESHOLD - 0.01)
 
                         if max_val > best_match_val:
                             best_match_val = max_val
@@ -5900,6 +5971,59 @@ class FishingBot:
             self.on_status_update(f"[W{self.bot_id+1}] Classic fish detection timeout")
         return False
     
+    def _other_emote(self, frame, box: dict, how: str, lp) -> bool:
+        """True when the bubble in ``box`` (x, y, w, h in ``frame``) holds
+        another emoticon than the bite (an emote of the player or of someone
+        on the same spot, bite_bubble.other_emote): not a bite."""
+        try:
+            other, scores = other_emote(frame, box["x"], box["y"], box["w"], box["h"])
+        except Exception:
+            diag.exc("emoticon check", tag=self.diag_tag)
+            return False
+        if other is None:
+            return False
+        lp.count("other_emotes")
+        self._other_emotes += 1
+        if self._other_emotes == 1 or self._other_emotes % 20 == 0:
+            top = ", ".join(f"{n}:{v:.2f}" for n, v in sorted(((n, v) for n, v in scores.items() if isinstance(n, int)), key=lambda t: -t[1])[:3])
+            top += f"; cyan {scores.get('cyan', 0):.3f}"
+            diag.first("classic_other_emote", frame, tag=self.diag_tag, note=f"{how}: emoticon {other} ({top})")
+            diag.log("DECISION", f"bubble ({how}) holds emoticon {other}, not the bite ({top}; bite "
+                                 f"{scores.get(11, 0):.2f}): no bite, {self._other_emotes} so far", tag=self.diag_tag)
+        return True
+
+    def _grown_into_other_emote(self, appeared: dict, crop_left: int, crop_w: int, win_h: int,
+                                seen_at: float, lp) -> bool:
+        """A bubble seen as it pops in (a few px of new white) is too small
+        to tell its icon. Chaos run 2026-12-04: an emote over the head was
+        taken for the bite that way (11 catches from 10 worms). The reel
+        waits classic_fishing_delay anyway: the first part of it watches the
+        bubble grow and checks its icon (True: another emoticon, no bite).
+        The reel moment is still counted from ``seen_at``."""
+        delay = float(self.config.get('classic_fishing_delay', 3.0))
+        budget = min(0.6, delay * 0.4)
+        if budget <= 0.05:
+            return False
+        side = max(12, int(round(win_h * 0.05)))
+        cx = appeared["x"] + appeared["w"] / 2.0
+        cy = appeared["y"] + appeared["h"] / 2.0
+        # Grows up from where it popped in (the tail end shows first)
+        guess = {"x": int(cx - side / 2), "y": int(cy - side * 0.9), "w": side, "h": side}
+        win_w = crop_left * 2 + crop_w
+        while self.running and time.perf_counter() - seen_at < budget:
+            time.sleep(0.08)
+            frame = self.capture_window_region(crop_left, 0, crop_w, win_h >> 1)
+            if frame is None or not self._last_frame_usable:
+                continue
+            try:
+                shape = find_bite_bubble(frame, win_w, win_h, crop_left)
+            except Exception:
+                shape = None
+            box = shape if shape is not None and abs(shape["x"] + shape["w"] / 2.0 - cx) < side else guess
+            if self._other_emote(frame, box, "bubble appeared, grown", lp):
+                return True
+        return False
+
     def _classic_bite_seen(self, seen_at: float, start_time: float, scale, confidence: float) -> bool:
         """A bite was seen on the frame grabbed at ``seen_at`` (perf_counter):
         notes the bite time, keeps the picture ``scale`` (None: found by the
@@ -5987,6 +6111,21 @@ class FishingBot:
             f"or on the login screen? Bait was not written off. Stopping bot.")
         return False
 
+    # How long the cast key is held. The game casts from a key *state*
+    # (Space down sets it, Space up clears it: game.py StartAttack /
+    # EndAttack) that its frame update reads; all window messages are
+    # handled before each update. A tap shorter than a frame goes down and
+    # up in the same frame and casts nothing. At 12-20 FPS with stalls (a
+    # slow PC, or many clients at once: chaos run 2026-12-04) the 25 ms tap
+    # cast 1 time in 4 minutes, 80-300 ms 6-9 times, and a 300 ms hold did
+    # not reel in again. So the cast key is held at least as long as a
+    # human tap, and longer for a window whose casts bring nothing.
+    _CAST_HOLD_MIN = 0.08
+    _CAST_HOLD_MAX = 0.3
+
+    def _cast_hold(self) -> float:
+        return max(self._t_key_hold, self._CAST_HOLD_MIN, self._cast_hold_learned)
+
     def _on_missed_bite(self, cast_wait: Optional[float], limit: int, what: str) -> bool:
         """A cast was not followed by a bite. After ``limit`` in a row the
         bait key is taken to be empty. Returns False when that used up the
@@ -5999,6 +6138,12 @@ class FishingBot:
             return True
         self._report_cast(cast_wait, False)
         self.consecutive_failures += 1
+        if self._cast_hold() < self._CAST_HOLD_MAX:
+            # The cast may not have been taken at all (a frame longer than
+            # the tap): this window's casts are held longer from now on
+            self._cast_hold_learned = min(self._CAST_HOLD_MAX, self._cast_hold() * 2)
+            diag.log("DECISION", f"missed bite: cast key held {self._cast_hold() * 1000:.0f} ms from now on "
+                                 f"(a slow client may not see a shorter press)", tag=self.diag_tag)
         if self.consecutive_failures >= 2 and not self._game_screen_still_there():
             return False
         self._log(f"{what} ({self.consecutive_failures}/{limit})")
@@ -6232,6 +6377,8 @@ class FishingBot:
             overlap_ok = self._refuse_overlapping_windows()
             if diag.ENABLED and overlap_ok:
                 self._diag_startup_images()
+            if overlap_ok:
+                self._clear_view = self._gray_window()
         if not overlap_ok:
             return
 
@@ -6406,6 +6553,11 @@ class FishingBot:
                 self._focus_fail_since = None
                 self._cast_errors = 0
                 cast_time = time.perf_counter()
+                # The bite of a minigame found open instead of casting
+                # belongs to the cast before (it came after that wait gave up)
+                bite_from = self._sent_cast_time if already_open and self._sent_cast_time else cast_time
+                if not already_open:
+                    self._sent_cast_time = cast_time
                 cast_wait, self._last_cast_wait = self._last_cast_wait, None
                 if already_open:
                     cast_wait = None      # no cast: nothing to learn about the recast wait
@@ -6434,7 +6586,12 @@ class FishingBot:
                         break
                     if self._wait_interrupted:
                         continue   # paused: handled at the top of the loop (the line stays out)
-                    self._line_out = False
+                    # No minigame: the line is still in the water, and a bite
+                    # can come right after the wait gave up. The next cast
+                    # then finds that minigame open and plays it instead of
+                    # pressing bait and Space into it (which left it unplayed:
+                    # the panel "was open before the cast", so not learned).
+                    self._line_out = not minigame_detected
                     if not minigame_detected:
                         if self._handle_quest_dialog():
                             # It opened while the bot waited (or hid the
@@ -6494,6 +6651,12 @@ class FishingBot:
                     self._minigame_ever_seen = self._bite_ever_seen = True
                     self._report_cast(cast_wait, True)
                     bite = time.perf_counter() - cast_time
+                    if already_open:
+                        late = time.perf_counter() - bite_from
+                        if late > self._longest_bite:
+                            diag.log("DECISION", f"minigame found open {late:.1f}s after the last cast: "
+                                                 f"bites can come that late", tag=self.diag_tag)
+                        self._longest_bite = max(self._longest_bite, late)
                     self._longest_bite = max(self._longest_bite, bite)
                     if bite > watching_from + 0.15:
                         # Seen opening (not already open when the handling

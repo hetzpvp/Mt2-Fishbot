@@ -40,7 +40,7 @@ class _Bot:
     def _parked_point(self):
         return (0, 0)
 
-    def _click_window_point(self, point, what, park_at=None):
+    def _click_window_point(self, point, what, park_at=None, **_kw):
         self.clicks.append(point)
 
 
