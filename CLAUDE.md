@@ -65,8 +65,8 @@ before going on.
 
 This updates `src/version.py` (VERSION and the history line), both PyInstaller
 specs, and the README title, download links (GitHub release assets) and version
-history. It's safe to run again. Add `--virustotal URL` if the user gives a
-VirusTotal link.
+history. It's safe to run again. The VirusTotal link is added by itself once the
+exe is built (step 6); `--virustotal URL` overrides it.
 
 Then read the README and fix anything the release made untrue (features,
 troubleshooting, quick start). Only correct facts; don't rewrite it.
@@ -126,6 +126,11 @@ the exe also goes to `releases/windows/` (the local archive, gitignored).
 Warnings about broken tkinter or a missing numba `tbb12.dll` during the
 Windows build are harmless.
 
+Once the exe passed its smoke test, `build` also puts its VirusTotal report
+link (`https://www.virustotal.com/gui/file/<sha256 of the exe>`) into the
+README download line. The link is fixed by the file, so it is known before
+anything is uploaded; nothing goes to VirusTotal here.
+
 If the build or a smoke test fails, stop and report it.
 
 ### 7. Confirm with the user (the only question)
@@ -134,6 +139,8 @@ Use AskUserQuestion and show:
 - the version and the one-line summary
 - the release notes (or their path)
 - the asset sizes and the test result
+- the VirusTotal link (the exe is uploaded there by `publish`, after the user's
+  answer)
 - what goes into the release commit: a `git status --short` summary (it must
   include `README.md` and the three `docs/gui_*.png` screenshots)
 
@@ -160,12 +167,22 @@ End the message with the attribution lines from the session's system reminder.
 
 This checks that HEAD carries the version, the work tree is clean (no
 changes to tracked files, no untracked files under `src/`, `packaging/` or
-`assets/`), both assets passed their smoke test, the branch is `main`, and
-that the tag and release don't exist yet. It then runs the tests on the
+`assets/`), both assets passed their smoke test, the branch is `main`,
+the tag and release don't exist yet, the README links the VirusTotal report of
+the smoke-tested exe, and (unless `--draft`) the VirusTotal API key is there. It then runs the tests on the
 committed tree (unit + real-client, about 15 minutes, so use
 `run_in_background`) and stops if they fail. Then it creates the annotated tag `Mt2-Fishbot-vX.Y.Z`, pushes `main` and the tag,
 and creates the GitHub release (title `vX.Y.Z`, marked latest) with the three
-assets.
+assets. Last it uploads the Windows exe to VirusTotal (same bytes as the GitHub
+asset), submits the GitHub download URL, waits for the scan and writes
+`dist/release-X.Y.Z/VIRUSTOTAL.json` (detections per engine). A few PyInstaller
+false positives are normal; it warns at 5 or more: tell the user before they
+announce. For a draft nothing is uploaded: run `release.py vt` once the draft
+is published. If the upload fails, the release is still fine: retry with
+`.venv/bin/python tools/release.py vt` (`--rescan` asks for a fresh analysis).
+
+The API key is in `~/.config/mt2-fishbot/vt_api_key` (or `VT_API_KEY`). It is
+private: never print it, copy it into the repo, a log, memory or a commit.
 
 If it fails after the tag was pushed (for example the upload broke), don't
 delete or move the tag. Finish by hand with
@@ -181,22 +198,21 @@ or `gh release upload ... --clobber` for a missing asset.
 This fills the templates in `tools/announce/` (`discord.md`,
 `elitepvpers.txt`, BBCode) and writes `dist/release-X.Y.Z/announce-discord.md`
 and `announce-elitepvpers.txt`. The "What's new" bullets come from the release
-notes, and the downloads point at the GitHub release assets. Add
-`--mediafire URL` and `--virustotal URL` if the user has them, and run it
-again when they add one later. Nothing gets posted: show both texts to the
+notes, the downloads point at the GitHub release assets, and the VirusTotal
+link is the exe's file report. Add `--mediafire URL` if the user has one, and
+run it again when they add it later. Nothing gets posted: show both texts to the
 user in the report so they can copy them. If the user sends a newer post as
 the template, update the file in `tools/announce/` (keep the `{{...}}`
 placeholders) and commit it.
 
 ### 11. Report
 
-Give the release URL, the asset download URLs, the SHA-256 sums and the two
-announcement texts. Check that the README on GitHub
+Give the release URL, the asset download URLs, the SHA-256 sums, the
+VirusTotal link with its result (e.g. "2/72 engines flag it", and which) and
+the two announcement texts. Check that the README on GitHub
 (https://github.com/hetzpvp/Mt2-Fishbot) shows the new version and the new
 screenshots, and say so. Mention that the README links to the GitHub release
-assets. A MediaFire mirror or
-VirusTotal scan is optional and manual: if the user adds one, run
-`bump X.Y.Z --virustotal URL` and commit the README change.
+assets and the VirusTotal report. A MediaFire mirror is optional and manual.
 
 ### Never
 

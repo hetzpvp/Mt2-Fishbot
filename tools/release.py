@@ -9,7 +9,9 @@ Release helper for MT2 Fishing Bot. The full flow is in CLAUDE.md
     python tools/release.py bump X.Y.Z --notes "one-line changelog"
         Sets the version everywhere: src/version.py (VERSION + history line),
         packaging/build.spec, packaging/build_linux.spec, and README.md
-        (title, download links, version history). Safe to run again.
+        (title, download links, version history). Safe to run again. Once the
+        exe is built and smoke-tested, the download line also links its
+        VirusTotal report (--virustotal URL overrides it).
 
     python tools/release.py screenshots
         Renders the README screenshots (docs/gui_demo.png, gui_inventory.png,
@@ -31,7 +33,19 @@ Release helper for MT2 Fishing Bot. The full flow is in CLAUDE.md
         release with the assets. Refuses if HEAD does not carry the version,
         the work tree has changes that would not be in the tag, an asset is
         missing or did not pass its smoke test (VERIFIED.json), the tests
-        fail, or the tag exists.
+        fail, or the tag exists. After the GitHub release is created (not for
+        --draft) it uploads the Windows exe to VirusTotal, like 'vt'.
+
+    python tools/release.py vt [--version X.Y.Z] [--rescan] [--no-wait]
+        Uploads the Windows exe of a release to VirusTotal (skipped when
+        VirusTotal already has the file), waits for the scan and writes the
+        result to dist/release-X.Y.Z/VIRUSTOTAL.json. The report link is
+        https://www.virustotal.com/gui/file/<sha256 of the exe>: it is fixed
+        by the file, so build/bump/announce put it in the README and posts
+        before anything is uploaded. The exe is byte-identical to the GitHub
+        asset, so it is the scan of the GitHub download. API key: the
+        VT_API_KEY variable or ~/.config/mt2-fishbot/vt_api_key (never in the
+        repo, never printed).
 
     python tools/release.py announce --notes-file FILE [--mediafire URL]
             [--virustotal URL] [--date DD/MM/YYYY]
@@ -39,8 +53,9 @@ Release helper for MT2 Fishing Bot. The full flow is in CLAUDE.md
         dist/release-X.Y.Z/announce-discord.md and announce-elitepvpers.txt,
         from the templates in tools/announce/. The "What's new" bullets come
         from the release notes file. Downloads point at the GitHub release
-        assets (plus MediaFire if given). Run it again after adding a
-        MediaFire or VirusTotal link. Nothing is posted anywhere.
+        assets (plus MediaFire if given). The VirusTotal link defaults to the
+        file report of the smoke-tested exe. Run it again after adding a
+        MediaFire link. Nothing is posted anywhere.
 """
 
 import argparse
@@ -54,6 +69,10 @@ import subprocess
 import sys
 import tarfile
 import time
+import urllib.error
+import urllib.parse
+import urllib.request
+import uuid
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 REPO = "hetzpvp/Mt2-Fishbot"
@@ -91,6 +110,9 @@ def asset_url(v, name):
 VERIFIED = "VERIFIED.json"   # in release_dir: {asset name: sha256} of the assets that passed a smoke test
 # Paths whose untracked files would end up in a binary without being in the tag
 BUILD_INPUTS = ("src", "packaging", "assets")
+VT_RESULT = "VIRUSTOTAL.json"   # in release_dir: the last VirusTotal scan of the Windows exe
+VT_API = "https://www.virustotal.com/api/v3"
+VT_KEY_FILE = os.path.expanduser("~/.config/mt2-fishbot/vt_api_key")
 
 
 # ---------------------------------------------------------------- helpers
@@ -195,7 +217,7 @@ def cmd_bump(args):
         VERSION_FILE: set_version_py(vp, v, args.notes),
         WIN_SPEC: set_spec_name(read(WIN_SPEC), v, linux=False),
         LINUX_SPEC: set_spec_name(read(LINUX_SPEC), v, linux=True),
-        README: set_readme(read(README), v, args.notes, args.virustotal),
+        README: set_readme(read(README), v, args.notes, args.virustotal or vt_link(release_dir(v), v)),
     }
     for path, text in edits.items():
         changed = text != read(path)
@@ -304,6 +326,8 @@ def cmd_status(args):
         ("xvfb-run (smoke tests)", shutil.which("xvfb-run") is not None),
         ("Wine mscms.dll (Qt 6.12 windows plugin; Fedora: wine-cms)", wine_has_mscms()),
         ("gh logged in", out(["gh", "auth", "status"])[0] == 0),
+        (f"VirusTotal API key (VT_API_KEY or {VT_KEY_FILE.replace(os.path.expanduser('~'), '~')})",
+         vt_key() is not None),
     ]:
         print(f"  {'ok ' if ok else 'NO '} {label}")
     drift = stack_drift()
@@ -322,6 +346,13 @@ def cmd_status(args):
             p = os.path.join(rd, f)
             if os.path.isfile(p):
                 print(f"  {os.path.getsize(p) / 1e6:8.1f} MB  {f}")
+    link = vt_link(rd, v)
+    if link:
+        scan = read_vt_result(rd)
+        if scan and scan.get("sha256") == read_verified(rd).get(win_asset(v)):
+            print(f"VirusTotal: {vt_summary(scan.get('stats') or {})}, {scan.get('date', '?')}: {link}")
+        else:
+            print(f"VirusTotal: exe not scanned yet (publish uploads it): {link}")
     print("README screenshots (docs/):")
     for n in SCREENSHOTS:
         got = screenshot_version(os.path.join(ROOT, "docs", n))
@@ -558,6 +589,17 @@ def cmd_build(args):
     for line in sums:
         h, name = line.split("  ")
         print(f"  {os.path.getsize(os.path.join(rd, name)) / 1e6:8.1f} MB  {name}  sha256 {h}")
+    link = vt_link(rd, v)
+    if link:
+        text = read(README)
+        try:
+            new = set_readme(text, v, None, link)
+        except ValueError as e:
+            print(f"README not updated with the VirusTotal link ({e}): run bump {v}")
+        else:
+            if new != text:
+                write(README, new)
+                print(f"README download line: VirusTotal link of this exe ({link})")
     if not ok:
         sys.exit("a smoke test failed (see above)")
 
@@ -613,6 +655,14 @@ def cmd_publish(args):
         sys.exit(f"tag {tag} already exists")
     if out(["gh", "release", "view", tag, "--repo", REPO])[0] == 0:
         sys.exit(f"GitHub release {tag} already exists")
+    link = vt_link(rd, v)
+    if link not in readme_download_line(read(README)):
+        sys.exit(f"the README download line does not link the VirusTotal report of this exe ({link}):\n"
+                 f"run 'release.py bump {v}' and commit README.md")
+    if not args.draft:
+        problem = vt_key_problem()
+        if problem:
+            sys.exit(problem)
     # The committed tree (it is clean, see above) is what gets tagged.
     print("running the tests (unit + real-client) on the committed tree…", flush=True)
     if subprocess.run([sys.executable, os.path.join(ROOT, "tools", "run_tests.py"), "-q"], cwd=ROOT).returncode:
@@ -629,6 +679,15 @@ def cmd_publish(args):
         cmd.append("--latest")
     run(cmd)
     print(f"\nreleased: https://github.com/{REPO}/releases/tag/{tag}")
+    if args.draft:
+        print(f"draft: the exe is not on VirusTotal yet. After publishing the draft run 'release.py vt'\n"
+              f"(the README already links {link})")
+        return
+    try:
+        vt_scan(v)
+    except VTError as e:
+        sys.exit(f"the release is out, but the VirusTotal upload failed: {e}\n"
+                 f"retry with: .venv/bin/python tools/release.py vt")
 
 
 # ---------------------------------------------------------------- screenshots
@@ -764,8 +823,188 @@ def cmd_announce(args):
     for kind, tpl in ANNOUNCE_TEMPLATES.items():
         ext = os.path.splitext(tpl)[1]
         path = os.path.join(rd, f"announce-{kind}{ext}")
-        write(path, render_announcement(kind, v, highlights, date, args.mediafire, args.virustotal))
+        write(path, render_announcement(kind, v, highlights, date, args.mediafire,
+                                        args.virustotal or vt_link(rd, v)))
         print(f"wrote {os.path.relpath(path, ROOT)}")
+
+
+# ---------------------------------------------------------------- VirusTotal
+
+class VTError(Exception):
+    pass
+
+
+def vt_file_url(sha):
+    """The VirusTotal report page of a file: fixed by its SHA-256."""
+    return f"https://www.virustotal.com/gui/file/{sha}"
+
+
+def vt_link(rd, v):
+    """The report link of the release's smoke-tested Windows exe, or None
+    before one passed (an exe that did not would never be released)."""
+    sha = read_verified(rd).get(win_asset(v))
+    return vt_file_url(sha) if sha else None
+
+
+def readme_download_line(text):
+    m = re.search(r"^\*\*Download v[^\n]*$", text, re.M)
+    return m.group(0) if m else ""
+
+
+def vt_key():
+    """The API key, from VT_API_KEY or VT_KEY_FILE. Never print it."""
+    key = os.environ.get("VT_API_KEY", "").strip()
+    if not key:
+        try:
+            with open(VT_KEY_FILE, encoding="utf-8") as f:
+                key = f.read().strip()
+        except OSError:
+            key = ""
+    return key or None
+
+
+def vt_key_problem():
+    if vt_key() is None:
+        return (f"no VirusTotal API key: put it in {VT_KEY_FILE} (chmod 600) or VT_API_KEY;"
+                " use --draft to release without the upload")
+    return None
+
+
+def multipart(field, filename, data):
+    """(body, content type) of a multipart/form-data upload of one file."""
+    boundary = uuid.uuid4().hex
+    head = (f"--{boundary}\r\nContent-Disposition: form-data; name=\"{field}\"; filename=\"{filename}\"\r\n"
+            "Content-Type: application/octet-stream\r\n\r\n").encode()
+    return head + data + f"\r\n--{boundary}--\r\n".encode(), f"multipart/form-data; boundary={boundary}"
+
+
+def vt_request(method, url, body=None, ctype=None, timeout=60, missing_ok=False):
+    """One VirusTotal API call -> parsed JSON (None for a 404 when
+    missing_ok). Waits out the public API's rate limit (4 requests/min)."""
+    key = vt_key()
+    if key is None:
+        raise VTError(vt_key_problem())
+    headers = {"x-apikey": key, "accept": "application/json"}
+    if ctype:
+        headers["content-type"] = ctype
+    for attempt in range(4):
+        req = urllib.request.Request(url if url.startswith("http") else VT_API + url,
+                                     data=body, headers=headers, method=method)
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as r:
+                return json.load(r)
+        except urllib.error.HTTPError as e:
+            if e.code == 404 and missing_ok:
+                return None
+            if e.code == 429 and attempt < 3:
+                print("VirusTotal rate limit: waiting a minute…", flush=True)
+                time.sleep(61)
+                continue
+            try:
+                msg = json.load(e).get("error", {}).get("message", "")
+            except ValueError:
+                msg = ""
+            if e.code == 401:
+                raise VTError("VirusTotal refused the API key (401)") from None
+            raise VTError(f"{method} {url.split('?')[0]}: HTTP {e.code} {msg}".strip()) from None
+        except (urllib.error.URLError, TimeoutError, OSError) as e:
+            if attempt < 3:
+                time.sleep(10)
+                continue
+            raise VTError(f"{method} {url.split('?')[0]}: {e}") from None
+    raise VTError(f"{method} {url}: rate limited")
+
+
+def vt_summary(stats):
+    flagged = stats.get("malicious", 0) + stats.get("suspicious", 0)
+    total = sum(stats.get(k, 0) for k in ("malicious", "suspicious", "undetected", "harmless"))
+    return f"{flagged}/{total} engines flag it"
+
+
+def vt_flagged(results):
+    """'Engine: label' of every engine that calls the file malicious/suspicious."""
+    return sorted(f"{name}: {r.get('result') or r.get('category')}" for name, r in (results or {}).items()
+                  if r.get("category") in ("malicious", "suspicious"))
+
+
+def read_vt_result(rd):
+    try:
+        with open(os.path.join(rd, VT_RESULT), encoding="utf-8") as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return None
+
+
+def vt_scan(v, rescan=False, wait=True, timeout=1200):
+    """Uploads the release's Windows exe to VirusTotal (unless it already has
+    it), also submits its GitHub download URL, waits for the analysis and
+    writes VIRUSTOTAL.json. Raises VTError."""
+    rd = release_dir(v)
+    exe = os.path.join(rd, win_asset(v))
+    if not os.path.exists(exe):
+        raise VTError(f"no {os.path.relpath(exe, ROOT)} (run build)")
+    sha = sha256(exe)
+    link = vt_file_url(sha)
+    known = vt_request("GET", f"/files/{sha}", missing_ok=True)
+    analysis = None
+    if known is None:
+        size = os.path.getsize(exe)
+        print(f"uploading {win_asset(v)} ({size / 1e6:.1f} MB) to VirusTotal…", flush=True)
+        if size > 32_000_000:     # /files takes up to 32 MB; bigger ones go to an upload URL (650 MB)
+            url = vt_request("GET", "/files/upload_url")["data"]
+        else:
+            url = "/files"
+        with open(exe, "rb") as f:
+            body, ctype = multipart("file", win_asset(v), f.read())
+        analysis = vt_request("POST", url, body, ctype, timeout=1800)["data"]["id"]
+    elif rescan:
+        print("VirusTotal already has this exe: asking for a new analysis", flush=True)
+        analysis = vt_request("POST", f"/files/{sha}/analyse")["data"]["id"]
+    else:
+        print("VirusTotal already has this exe: using its last analysis", flush=True)
+    # The GitHub download URL, so the report shows where the file is served.
+    gh_url = asset_url(v, win_asset(v))
+    try:
+        vt_request("POST", "/urls", urllib.parse.urlencode({"url": gh_url}).encode(),
+                   "application/x-www-form-urlencoded")
+    except VTError as e:
+        print(f"(GitHub URL not submitted: {e})")
+    print(f"report: {link}", flush=True)
+    if analysis and wait:
+        print("waiting for the scan (usually a few minutes)…", flush=True)
+        end = time.time() + timeout
+        while True:
+            status = vt_request("GET", f"/analyses/{analysis}")["data"]["attributes"].get("status")
+            if status == "completed":
+                break
+            if time.time() > end:
+                print(f"scan still {status} after {timeout // 60} min: the report link works anyway;"
+                      " run 'release.py vt --version " + v + "' later for the result")
+                return link
+            time.sleep(20)
+    if analysis and not wait:
+        return link
+    attrs = (vt_request("GET", f"/files/{sha}", missing_ok=True) or {}).get("data", {}).get("attributes", {})
+    stats = attrs.get("last_analysis_stats") or {}
+    flagged = vt_flagged(attrs.get("last_analysis_results"))
+    result = {"version": v, "file": win_asset(v), "sha256": sha, "link": link,
+              "date": time.strftime("%Y-%m-%d %H:%M", time.localtime(attrs.get("last_analysis_date") or time.time())),
+              "stats": stats, "flagged": flagged}
+    write(os.path.join(rd, VT_RESULT), json.dumps(result, indent=2) + "\n")
+    print(f"VirusTotal: {vt_summary(stats)}" + (": " + "; ".join(flagged) if flagged else ""))
+    if len(flagged) >= 5:
+        print("WARNING: 5 or more engines flag the exe. Look at the report before announcing the release.")
+    return link
+
+
+def cmd_vt(args):
+    v = args.version or current_version()
+    if not VERSION_RE.match(v):
+        sys.exit(f"not a version: {v}")
+    try:
+        vt_scan(v, rescan=args.rescan, wait=not args.no_wait)
+    except VTError as e:
+        sys.exit(str(e))
 
 
 # ---------------------------------------------------------------- main
@@ -777,7 +1016,8 @@ def main():
     b = sub.add_parser("bump")
     b.add_argument("version")
     b.add_argument("--notes", help="one-line changelog for version.py and the README history")
-    b.add_argument("--virustotal", help="VirusTotal URL to add to the README download line")
+    b.add_argument("--virustotal", help="VirusTotal URL for the README download line "
+                   "(default: the file report of the smoke-tested exe, once built)")
     b.set_defaults(fn=cmd_bump)
     sub.add_parser("screenshots").set_defaults(fn=cmd_screenshots)
     bd = sub.add_parser("build")
@@ -792,9 +1032,14 @@ def main():
     an = sub.add_parser("announce")
     an.add_argument("--notes-file", required=True, help="release notes; its '## What's new' bullets are used")
     an.add_argument("--mediafire", help="MediaFire mirror URL of the Windows exe")
-    an.add_argument("--virustotal", help="VirusTotal URL")
+    an.add_argument("--virustotal", help="VirusTotal URL (default: the file report of the smoke-tested exe)")
     an.add_argument("--date", help="release date, DD/MM/YYYY (default: today)")
     an.set_defaults(fn=cmd_announce)
+    vt = sub.add_parser("vt", help="upload the Windows exe to VirusTotal and wait for the scan")
+    vt.add_argument("--version", help="release to scan (default: the current version)")
+    vt.add_argument("--rescan", action="store_true", help="ask for a new analysis if VirusTotal has the file")
+    vt.add_argument("--no-wait", action="store_true", help="upload and return without waiting for the result")
+    vt.set_defaults(fn=cmd_vt)
     args = p.parse_args()
     args.fn(args)
 

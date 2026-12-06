@@ -5,7 +5,7 @@ Free fishing-minigame bot for Metin2. No subscriptions, no licenses.
 
 [Video tutorial](https://youtu.be/M0THxnio894) · [Download v2.0.7](https://github.com/hetzpvp/Mt2-Fishbot/releases/latest) · [Discord server support](https://discord.gg/vZaHCRFqW7)
 
-**Download v2.0.7:** [Windows .exe](https://github.com/hetzpvp/Mt2-Fishbot/releases/download/Mt2-Fishbot-v2.0.7/Fishing-Puzzle-Player-v2.0.7-windows.exe) · [Linux binary](https://github.com/hetzpvp/Mt2-Fishbot/releases/download/Mt2-Fishbot-v2.0.7/Fishing-Puzzle-Player-v2.0.7-linux.tar.gz) · [All releases](https://github.com/hetzpvp/Mt2-Fishbot/releases)
+**Download v2.0.7:** [Windows .exe](https://github.com/hetzpvp/Mt2-Fishbot/releases/download/Mt2-Fishbot-v2.0.7/Fishing-Puzzle-Player-v2.0.7-windows.exe) · [Linux binary](https://github.com/hetzpvp/Mt2-Fishbot/releases/download/Mt2-Fishbot-v2.0.7/Fishing-Puzzle-Player-v2.0.7-linux.tar.gz) · [VirusTotal scan](https://www.virustotal.com/gui/file/ae6cdd5e75440e3046576a450225d9014a60e2ea47c1d9456016a3b84d540c6b) · [All releases](https://github.com/hetzpvp/Mt2-Fishbot/releases)
 
 ![GUI](docs/gui_demo.png)
 

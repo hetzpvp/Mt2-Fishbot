@@ -40,3 +40,6 @@ Minigame.code-workspace
 # Release builds: 150+ MB each, over GitHub's 100 MB file limit. Publish them
 # as GitHub Releases (or the MediaFire link in the README), not in the tree.
 releases/**/*.exe
+
+# VirusTotal API key: keep it in ~/.config/mt2-fishbot/, never here
+vt_api_key*

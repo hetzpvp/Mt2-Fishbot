@@ -178,3 +178,60 @@ def test_screenshot_tool_renders_the_readme_pictures(tmp_path):
         assert path.exists(), name
         assert release.screenshot_version(str(path)) == version, name
     assert not (tmp_path / "bot_config.json").exists()
+
+
+# ---------------------------------------------------------------- VirusTotal
+
+SHA = "ab" * 32
+
+
+def test_virustotal_link_is_the_file_report_of_the_smoke_tested_exe(tmp_path):
+    rd = str(tmp_path)
+    assert release.vt_link(rd, V) is None            # nothing built yet
+    release.write_verified(rd, {release.linux_asset(V): "cd" * 32})
+    assert release.vt_link(rd, V) is None            # only the Linux asset passed
+    release.write_verified(rd, {release.win_asset(V): SHA})
+    assert release.vt_link(rd, V) == f"https://www.virustotal.com/gui/file/{SHA}"
+
+
+def test_readme_download_line_carries_the_virustotal_link():
+    link = release.vt_file_url(SHA)
+    text = release.set_readme(release.read(release.README), V, "New stuff", link)
+    line = release.readme_download_line(text)
+    assert line.startswith(f"**Download v{V}:**")
+    assert f"[VirusTotal scan]({link})" in line
+    # a build without the link (before the smoke test) drops it again
+    assert link not in release.readme_download_line(release.set_readme(text, V, None, None))
+
+
+def test_virustotal_key_from_env_or_file(tmp_path, monkeypatch):
+    keyfile = tmp_path / "vt_api_key"
+    monkeypatch.setattr(release, "VT_KEY_FILE", str(keyfile))
+    monkeypatch.delenv("VT_API_KEY", raising=False)
+    assert release.vt_key() is None
+    assert "no VirusTotal API key" in release.vt_key_problem()
+    keyfile.write_text("filekey\n")
+    assert release.vt_key() == "filekey"
+    monkeypatch.setenv("VT_API_KEY", "envkey")
+    assert release.vt_key() == "envkey"
+    assert release.vt_key_problem() is None
+
+
+def test_virustotal_upload_body():
+    body, ctype = release.multipart("file", "a.exe", b"MZ\x00\x01")
+    boundary = ctype.split("boundary=", 1)[1]
+    assert ctype.startswith("multipart/form-data; ")
+    assert body.startswith(f"--{boundary}\r\n".encode())
+    assert b'name="file"; filename="a.exe"' in body
+    assert b"\r\n\r\nMZ\x00\x01\r\n" in body
+    assert body.endswith(f"--{boundary}--\r\n".encode())
+
+
+def test_virustotal_summary():
+    stats = {"malicious": 2, "suspicious": 1, "undetected": 60, "harmless": 0,
+             "timeout": 3, "type-unsupported": 9}
+    assert release.vt_summary(stats) == "3/63 engines flag it"
+    results = {"B": {"category": "malicious", "result": "Trojan.X"},
+               "A": {"category": "suspicious", "result": None},
+               "C": {"category": "undetected", "result": None}}
+    assert release.vt_flagged(results) == ["A: suspicious", "B: Trojan.X"]
