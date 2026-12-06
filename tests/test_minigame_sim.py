@@ -178,6 +178,15 @@ class BotPlaysTests(unittest.TestCase):
         game, _bot, logs = self._session("official", config={"human_like_clicking": True})
         self.assertGreaterEqual(game.stats["caught"], 2, logs[-12:])
 
+    def test_bait_key_is_held_long_enough_on_a_slow_client(self):
+        # chaos run 2026-12-05 (12-20 FPS with stalls): the bait key was
+        # tapped for 25 ms and mostly lost, the casts went out without bait,
+        # no bite came, and the full bait key was taken for empty
+        game, bot, logs = self._session("official", games=3, min_key_hold=0.06)
+        self.assertGreaterEqual(game.stats["caught"], 3, logs[-12:])
+        self.assertEqual(game.stats["casts_without_bait"], 0, logs[-12:])
+        self.assertFalse(any("assuming it is empty" in m for m in logs), logs[-12:])
+
     def test_catches_are_opened(self):
         game = bench.quick_game("official")
         config = {"auto_fish_handling": True, "fish_actions": {n: "open" for n in game._item_names}}

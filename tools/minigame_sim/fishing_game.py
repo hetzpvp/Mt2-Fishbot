@@ -47,6 +47,13 @@ awkward clients and connections the bot has to cope with:
 - ``shift_confirm_world``  after the first YES, the world behind that button
                     stays 17 gray levels off (the rod and character moved)
 - ``drop_completes``  the DROP click drops the item; no YES dialog follows
+- ``invite_on_pickup``  this many pickups open someone else's yes / no (a guild
+                    invite, chaos round 12) right after the item is picked up:
+                    its YES sits where the drop's does, a ground click inside it
+                    does nothing (the item stays on the cursor), its YES is
+                    counted in ``invites_accepted``. Closes after ``invite_ttl``
+- ``invite_at_ground``  this many ground clicks land on such an invite that
+                    opened a moment before them (no drop dialog)
 - ``pickup_hides_slot``  the slot of a picked-up item shows empty (a client
                     that does not keep drawing it there)
 - ``held_icon_anchor``  where the copy on the cursor is drawn: "center" on the
@@ -308,8 +315,20 @@ class FishingGame:
                  frame_rate=0, living_world=False, prefill=0, rod_animation=0.0, mount_time=(0.15, 0.2),
                  slow_mount_chance=0.0, slow_mount_time=0.3, mount_key="g", direct_yes_no=False,
                  dialog_steps=None, shift_confirm_world=False, drop_completes=False,
-                 catch_names=None):
+                 catch_names=None, min_key_hold=0.0, invite_on_pickup=0, invite_at_ground=0,
+                 invite_ttl=2.0):
         self.W, self.H = size
+        # A key let go sooner than this is lost (a slow client: one long
+        # frame sees it down and up again, like the game's key-state reads)
+        self.min_key_hold = min_key_hold
+        self.invite_on_pickup = invite_on_pickup
+        self.invite_at_ground = invite_at_ground
+        self.invite_ttl = invite_ttl
+        self.invite_until = None           # someone else's yes / no is open until then
+        self._invite_from = 0.0
+        self.invites_shown = 0
+        self.invites_accepted = 0
+        self._keys_down = {}
         self.rng = random.Random(seed)
         self.clock = clock
         self.bite_delay = bite_delay
@@ -417,7 +436,7 @@ class FishingGame:
                           lost_confirm_clicks=0, tuna_dialogs=0, tuna_stray_clicks=0,
                           tuna_keys_ignored=0, tuna_closed=0, tuna_cancelled_casts=0, mounts=0,
                           dismounts=0, mount_keys_lost=0, casts_mounted=0, quick_skips=0,
-                          clicks_lost=0, empty_catches=0)
+                          clicks_lost=0, empty_catches=0, keys_lost=0)
 
         # inventory
         self.inventory_enabled = inventory
@@ -734,10 +753,20 @@ class FishingGame:
     MODIFIERS = ("ctrl", "ctrl_l", "ctrl_r", "Key.ctrl", "Key.ctrl_l")
 
     def key_up(self, name):
-        """A key is let go (only Ctrl matters)."""
+        """A key is let go: Ctrl, or (``min_key_hold``) the key acts now,
+        if it was held long enough."""
         with self.lock:
-            if str(name) in self.MODIFIERS:
+            name = str(name)
+            if name in self.MODIFIERS:
                 self.ctrl = False
+                return
+            down = self._keys_down.pop(name, None)
+        if down is not None:
+            if self.clock() - down < self.min_key_hold:
+                with self.lock:
+                    self.stats["keys_lost"] += 1
+                return
+            self._key_action(name)
 
     def _mount_toggle(self, now):
         """Ctrl + the mount key: get on the horse, or off it. One toggle at a
@@ -754,13 +783,21 @@ class FishingGame:
 
     def key(self, name):
         """'space' casts; Ctrl is held until ``key_up``; Ctrl + the mount
-        key toggles the horse; any other key counts as a bait hotkey."""
+        key toggles the horse; any other key counts as a bait hotkey. With
+        ``min_key_hold`` a key acts when it is let go (see key_up)."""
+        name = str(name)
         with self.lock:
-            self.update()
-            name = str(name)
             if name in self.MODIFIERS:
                 self.ctrl = True
                 return
+            if self.min_key_hold and not self.ctrl:
+                self._keys_down[name] = self.clock()
+                return
+        self._key_action(name)
+
+    def _key_action(self, name):
+        with self.lock:
+            self.update()
             if self.tuna is not None:
                 self.stats["tuna_keys_ignored"] += 1
                 return
@@ -903,6 +940,17 @@ class FishingGame:
                     self.stats["stray_clicks"] += 1
                 return
 
+            if self.invite_until is not None and now >= self.invite_until:
+                self.invite_until = None
+            if self.invite_until is not None:
+                cx, cy = self.W // 2, self.H // 2 + 30
+                if abs(x - cx) <= 110 and abs(y - cy) <= 40:
+                    # someone else's yes / no takes every click inside it
+                    if button == "left" and self._near(x, y, self.confirm_button, 32, 12):
+                        self.invites_accepted += 1
+                        self.invite_until = None
+                    return
+
             if not self.inventory_enabled:
                 return
 
@@ -983,6 +1031,9 @@ class FishingGame:
                     if self.pickup_hides_slot:
                         del page[slot]
                     self.carrying = (self.page, slot, name)
+                    if self.invite_on_pickup > 0:
+                        self.invite_on_pickup -= 1
+                        self._open_invite(now + 0.05)
                 return
 
             if self.carrying is None and button == "left":
@@ -990,11 +1041,21 @@ class FishingGame:
                 self._emit("walk", f"({x},{y})")
                 return
             if self.carrying is not None and button == "left":
+                if self.invite_at_ground > 0:
+                    # an invite that opened just before this click took it
+                    self.invite_at_ground -= 1
+                    self._open_invite(now)
+                    return
                 if self.blocked_ground_clicks > 0:
                     self.blocked_ground_clicks -= 1
                     self.stats["blocked_ground_clicks"] += 1
                     return
                 self.dialog = "confirm" if self._ground_asks_yes_no() else "drop"
+
+    def _open_invite(self, at):
+        self.invite_until = at + self.invite_ttl
+        self._invite_from = at
+        self.invites_shown += 1
 
     BAIT_FISH = ("Shrimp_living.jpg", "Vai_living.jpg")
 
@@ -1306,6 +1367,13 @@ class FishingGame:
                     self._button(frame, self.drop_button, "DROP")
                 else:
                     self._button(frame, self.confirm_button, "YES")
+            if self.invite_until is not None and self._invite_from <= now < self.invite_until:
+                # someone else's yes / no, over the drop dialog's place
+                cx, cy = self.W // 2, self.H // 2 + 30
+                cv2.rectangle(frame, (cx - 110, cy - 40), (cx + 110, cy + 40), (70, 70, 70), -1)
+                cv2.putText(frame, "Join the guild?", (cx - 70, cy - 18), cv2.FONT_HERSHEY_SIMPLEX, 0.45,
+                            (220, 220, 220), 1, cv2.LINE_AA)
+                self._button(frame, self.confirm_button, "YES")
             if self.carrying is not None and self.dialog is None and self.held_icon_anchor != "nowhere":
                 cx, cy = self.cursor
                 x1, y1 = (cx if self.held_icon_anchor == "left" else cx - SLOT // 2), cy - SLOT // 2

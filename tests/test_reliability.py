@@ -253,6 +253,27 @@ class DropLoopTests(unittest.TestCase):
         self.assertTrue(any("item put back" in m for m in logs), logs[-10:])
         self.assertGreaterEqual(game.stats["dropped"], 1, logs[-10:])   # later drops still work
 
+    def test_an_invite_over_the_drop_place_before_the_ground_click_gets_no_yes(self):
+        # chaos round 12 (2026-12-06): a guild invite opened 0.36 s before the
+        # ground click, the click landed on it (the fish stayed on the
+        # cursor), the invite was taken for the drop dialog and got the Yes
+        game, cfg = self._game_and_config(invite_on_pickup=1, direct_yes_no=True)
+        bot, logs, blind = self._run(game, cfg, catches=4)
+        self.assertEqual(game.invites_shown, 1, logs[-10:])
+        self.assertEqual(game.invites_accepted, 0, "the invite got the drop's Yes")
+        self.assertIsNone(game.carrying, "the item was left on the cursor")
+        self.assertGreaterEqual(game.stats["dropped"], 1, logs[-10:])   # dropped once the invite was gone
+
+    def test_an_invite_that_took_the_ground_click_gets_no_yes(self):
+        # the same invite, opened just before the ground click: the click is
+        # its, no drop dialog comes, the fish is still on the cursor
+        game, cfg = self._game_and_config(invite_at_ground=1, direct_yes_no=True)
+        bot, logs, blind = self._run(game, cfg, catches=4)
+        self.assertEqual(game.invites_shown, 1, logs[-10:])
+        self.assertEqual(game.invites_accepted, 0, "the invite got the drop's Yes")
+        self.assertIsNone(game.carrying, "the item was left on the cursor")
+        self.assertGreaterEqual(game.stats["dropped"], 1, logs[-10:])
+
     def test_lost_drop_button_click_sends_no_confirm(self):
         game, cfg = self._game_and_config(lost_drop_buttons=1)
         bot, logs, blind = self._run(game, cfg)

@@ -570,6 +570,22 @@ class JigsawRealClientInputTests(unittest.TestCase):
         self.assertFalse(any("unknown piece" in m for m in rig.logs), rig.logs[-12:])
         self.assertEqual(game.errors, [])
 
+    def test_every_piece_drawn_late_is_waited_for(self):
+        # A slow client or a laggy line: every piece shows 1.5 s after the
+        # crate's Yes. The bot stopped looking after 0.4 s (1 s with colors
+        # at the cursor): with nothing seen it opened the next crate while
+        # the piece was still coming (the real client ignores that click, so
+        # crates "did not open" until a pause, chaos replay P); with colors
+        # it discarded the piece as unknown.
+        for stray in (False, True):
+            with self.subTest(stray_color=stray):
+                game = JigsawGame(seed=36, piece_delay=1.5, stray_color=stray)
+                rig = Rig([game])
+                self.assertTrue(rig.run(lambda: game.placed >= 4, timeout=60), rig.logs[-12:])
+                self.assertEqual(game.errors, [], rig.logs[-12:])
+                self.assertEqual(game.discarded, 0, rig.logs[-12:])
+                self.assertFalse(any(p for _, p in rig.pauses), rig.logs[-12:])
+
     def test_placement_dialog_is_answered(self):
         # diag 20261122_005427: the server asks "Place the piece here?" after
         # every click on the board; unanswered, no piece ever landed.
@@ -631,6 +647,110 @@ class SlowDialogTests(unittest.TestCase):
     again; the dialog going away then looked like one coming, and its Yes
     went onto nothing. 0 crates in 5 minutes."""
 
+    def test_two_refusals_answered_late_do_not_stop_the_bot(self):
+        """Guard. Chaos run 2026-12-05 (dialogs up to 1.5 s late, the
+        server's answers handled up to 1.2 s late, 10 % of placements
+        refused): the bot paused after refusals in a row on such a client.
+        Not reproduced here (two refusals answered late are survived); the
+        rig's server log of that run was lost."""
+        game = JigsawGame(seed=51, place_dialog=True, dialog_delay=(0.6, 0.9),
+                          refuse_places=2, answer_delay=1.2)
+        rig = Rig([game], {"jigsaw_dialog_wait_timeout": 0.3, "jigsaw_late_dialog_wait": 2.0})
+        rig.run(lambda: game.placed >= 4 or any(p for _, p in rig.pauses), timeout=90)
+        self.assertEqual(game.server_refusals, 2)
+        self.assertFalse(any(p for _, p in rig.pauses), rig.logs[-12:])
+        self.assertGreaterEqual(game.placed, 4, rig.logs[-12:])
+
+    def test_late_dialogs_left_open_are_not_taken_for_invites(self):
+        """Chaos run 2026-12-05: a "Place the piece here?" that came after
+        its wait was left open while only the crate's text was known; read
+        as someone else's, the bot paused after 30 s."""
+        game = JigsawGame(seed=50, dialog_delay=(0.5, 1.4), reask=True, dialog_text=True, place_dialog=True)
+        rig = Rig([game], {"jigsaw_dialog_wait_timeout": 0.3, "jigsaw_late_dialog_wait": 0.5,
+                           "jigsaw_foreign_dialog_wait": 5})
+        self.assertTrue(rig.run(lambda: game.placed >= 6, timeout=150), rig.logs[-12:])
+        self.assertFalse(any(p for _, p in rig.pauses), rig.logs[-12:])
+        self.assertEqual(game.errors, [])
+
+    def _last_piece_late(self, last_dialog):
+        """A board one piece short of full on a slow-dialog client:
+        ``last_dialog(game)`` gives the last piece's dialog delay (and may
+        slow the game's answer to its Yes). Played until the board's result
+        was confirmed and counted."""
+        # the result OK beside the Confirm button and the dialog clear of the
+        # board, as on the rig client
+        game = JigsawGame(pieces=[0] * 10, dialog_text=True, place_dialog=True, result_delay=0.3,
+                          result_button=(440, 400), clears_at_result=True)
+        empty = {(5, 1), (5, 2), (5, 3), (0, 1), (0, 2), (0, 3)}
+        for c in range(6):
+            for r in range(4):
+                if (c, r) not in empty:
+                    game.board.add((c, r))
+                    game.cell_figure[(c, r)] = (c + r) % 6
+        rig = Rig([game], {"jigsaw_dialog_wait_timeout": 0.3, "jigsaw_late_dialog_wait": 0.5,
+                           "jigsaw_foreign_dialog_wait": 4, "jigsaw_completion_animation_wait": 0.5,
+                           "jigsaw_result_confirm_timeout": 3})
+        bot = rig.bots[0]
+        delay = game._delay
+
+        def late_last(span):
+            return last_dialog(game) if game.dialog == "place" and len(game.board) == 23 else delay(span)
+        game._delay = late_last
+
+        def done():
+            return game.completed >= 1 and game.dialog is None and bot.boards_completed >= 1
+        self.assertTrue(rig.run(done, timeout=60), rig.logs[-14:])
+        self.assertFalse(any(p for _, p in rig.pauses), rig.logs[-12:])
+        self.assertFalse(any("not the jigsaw's is open" in m for m in rig.logs), rig.logs[-12:])
+        self.assertEqual(bot.boards_completed, 1)
+        self.assertEqual(game.errors, [])
+
+    def test_the_result_after_a_left_open_last_place_dialog(self):
+        """Chaos round 8 replay (slow-dialog client): the last piece's
+        "Place the piece here?" came after its wait and was confirmed as a
+        dialog left open; the board was finished by it, and its result was
+        taken for someone else's dialog: a pause."""
+        self._last_piece_late(lambda game: 5.0)     # after every wait
+
+    def test_the_result_after_a_late_last_placement(self):
+        """Chaos round 8 replay, again: the last piece's dialog came late
+        and was confirmed within the placement check, but the client drew
+        the piece and the result seconds later: the board was taken as not
+        finished, and the result for someone else's dialog."""
+        def late(game):
+            game.place_delay = 3.0      # the piece reaches the board 3 s after its Yes
+            return 0.6                  # after the dialog wait, within the placement check
+        self._last_piece_late(late)
+
+    def test_the_result_after_a_last_placement_under_lag(self):
+        """Chaos replay 5 (lag only): the last piece's dialog came at once,
+        but the board showed the piece, and the result, seconds after its
+        Yes; the result was taken for someone else's dialog."""
+        def lag(game):
+            game.place_delay = 3.0
+            return 0.0
+        self._last_piece_late(lag)
+
+    def test_a_late_piece_that_does_not_finish_ends_the_board_watch(self):
+        """After a late place Yes the board is watched for a finish; the
+        piece showing up without one ends the watch at once, and the round
+        starts over from a fresh read (chaos replay 5: the round went on
+        with the board read before the 6 s watch and planned around a
+        piece that had landed meanwhile)."""
+        game = JigsawGame(seed=64, dialog_text=True, place_dialog=True)
+        game.board.update({(0, 0), (1, 0)})
+        rig = Rig([game])
+        bot = rig.bots[0]
+        bot.running = True
+        before = game.mask()
+        game.board.add((2, 0))                               # the late piece, board not finished
+        bot._left_open_place = (time.perf_counter(), before)
+        t0 = time.perf_counter()
+        self.assertTrue(bot._finished_by_left_open_place())  # round over: read the board again
+        self.assertLess(time.perf_counter() - t0, 1.0)
+        self.assertEqual(bot.boards_completed, 0)
+        self.assertIsNone(bot._left_open_place)
+
     def test_late_crate_dialogs_still_open_crates(self):
         game = JigsawGame(seed=47, dialog_delay=(0.5, 1.4), reask=True)
         rig = Rig([game], {"jigsaw_dialog_wait_timeout": 0.3})
@@ -652,6 +772,137 @@ class ShortReadBoardTests(unittest.TestCase):
             self.assertEqual(bot._board_finished_unexpectedly(before), finished, after)
         bot._board_after_place = 0
         self.assertFalse(bot._board_finished_unexpectedly(0b11))   # a nearly empty board read empty: no
+
+
+class WrongSuspectCellsTests(unittest.TestCase):
+    """Chaos run 2026-12-05: two empty cells taken for filled (a placement
+    refused under lag) made the next piece look like the last one. No result
+    came; the board was counted then, and again at its real finish: 5
+    boards counted for 4 rewards."""
+
+    def test_a_board_counts_once_when_its_finish_is_seen(self):
+        game = JigsawGame(pieces=[0] * 10)
+        empty = {(5, 3), (5, 2), (5, 1)}
+        for c in range(6):
+            for r in range(4):
+                if (c, r) not in empty:
+                    game.board.add((c, r))
+                    game.cell_figure[(c, r)] = (c + r) % 6
+        rig = Rig([game], {"jigsaw_completion_animation_wait": 0.3, "jigsaw_result_confirm_timeout": 0.5})
+        bot = rig.bots[0]
+        bit = lambda c, r: (1 << 23) >> (c * 4 + r)
+        bot._suspect_mask = bit(5, 2) | bit(5, 1)
+        bot._suspect_board = game.mask()
+        self.assertTrue(rig.run(lambda: game.completed >= 1 and game.dialog is None, timeout=60), rig.logs[-12:])
+        time.sleep(0.5)
+        self.assertEqual(bot.boards_completed, 1, rig.logs[-12:])
+        self.assertEqual(game.errors, [])
+
+
+    def test_an_invite_in_the_result_wait_is_not_the_result(self):
+        """Chaos round 8 replay: a board taken as finished (a suspect cell
+        counted as filled) was not; a guild invite came during its result
+        wait, the saved OK point lay between the invite's Yes and No, and
+        that click counted a board with no reward."""
+        ok = (440, 384)                       # between the invite's Yes and No
+        game = JigsawGame(pieces=[0] * 10, dialog_text=True, result_button=ok)
+        empty = {(5, 3), (5, 2), (5, 1)}
+        for c in range(6):
+            for r in range(4):
+                if (c, r) not in empty:
+                    game.board.add((c, r))
+                    game.cell_figure[(c, r)] = (c + r) % 6
+        rig = Rig([game], {"jigsaw_completion_animation_wait": 0.3, "jigsaw_result_confirm_timeout": 2.0,
+                           "jigsaw_result_button_pos": list(ok)})
+        bot = rig.bots[0]
+        game.dialog, game.dialog_at = "result", 0.0      # the result as an earlier board showed it
+        bot._remember_result_look(ok)
+        game.dialog = None
+        bit = lambda c, r: (1 << 23) >> (c * 4 + r)
+        bot._suspect_mask = bit(5, 2) | bit(5, 1)
+        bot._suspect_board = game.mask()
+        wait = bot._confirm_board_result
+
+        def invite_then_wait():
+            if game.completed == 0:          # the board is not really finished
+                game.invite = ("Lyria invites you to a party.", time.perf_counter() + 4.0)
+                game.invite_shown = False
+            return wait()
+        bot._confirm_board_result = invite_then_wait
+        self.assertTrue(rig.run(lambda: game.completed >= 1 and game.dialog is None, timeout=60), rig.logs[-12:])
+        time.sleep(0.5)
+        self.assertEqual(bot.boards_completed, 1, rig.logs[-12:])
+        self.assertEqual((game.invites_accepted, game.invite_clicks), (0, 0), rig.logs)
+
+
+class ResultLeftOpenTests(unittest.TestCase):
+    """Chaos run 2026-12-05: a party invite open after a finished board; the
+    result OK point lay between the invite's Yes and No, and the "result
+    dialog left open" path clicked there twice (any dialog-sized change at
+    the OK point passed, the foreign-dialog guard only covers Confirm)."""
+
+    def _near_full(self, game, empty):
+        for c in range(6):
+            for r in range(4):
+                if (c, r) not in empty:
+                    game.board.add((c, r))
+                    game.cell_figure[(c, r)] = (c + r) % 6
+
+    def test_an_invite_over_the_result_ok_is_not_clicked(self):
+        game = JigsawGame(seed=51, pieces=[0] * 40, dialog_text=True, result_button=(400, 365),
+                          invites=(10 ** 6, 10 ** 6, None))
+        self._near_full(game, {(5, 3), (5, 2), (5, 1)})
+        rig = Rig([game], {"jigsaw_completion_animation_wait": 0.3, "jigsaw_foreign_dialog_wait": 4,
+                           "jigsaw_result_button_pos": [400, 365]})
+        self.assertTrue(rig.run(lambda: game.completed >= 1 and game.dialog is None, timeout=60), rig.logs[-12:])
+        game.invite_next = time.perf_counter()     # an invite now, and it stays
+        rig.run(lambda: any(p for _, p in rig.pauses), timeout=40)
+        self.assertGreaterEqual(game.invites_shown, 1)
+        self.assertEqual(game.invite_clicks, 0, rig.logs[-12:])
+        self.assertEqual(game.invites_accepted, 0, "the invite was accepted")
+
+    def test_a_result_left_open_is_still_confirmed(self):
+        # its OK point known (rig run 20261201_122507); the first OK click
+        # and the click again are both lost: the result stays up and is
+        # confirmed before the next round, its look matching the one seen
+        game = JigsawGame(seed=52, pieces=[0] * 40, dialog_text=True, result_button=(400, 365),
+                          lose_result_clicks=2)
+        self._near_full(game, {(5, 3), (5, 2), (5, 1)})
+        rig = Rig([game], {"jigsaw_completion_animation_wait": 0.3, "jigsaw_result_button_pos": [400, 365]})
+        self.assertTrue(rig.run(lambda: game.completed >= 1 and game.dialog is None and game.placed >= 2,
+                                timeout=60), rig.logs[-12:])
+        self.assertEqual(game.lost_result_clicks, 2)
+        self.assertFalse(any(p for _, p in rig.pauses), rig.logs[-12:])
+        self.assertEqual(rig.bots[0].boards_completed, 1, rig.logs[-12:])
+
+
+class StaleFrameTests(unittest.TestCase):
+    """Chaos run 2026-12-05 (slow PC, place dialog): the last piece's click
+    was followed by a hitch; one stale frame still showed the held piece over
+    the empty cells, the board read full, and the bot saved "this server
+    asks nothing" (jigsaw_place_dialog False). The late "Place the piece
+    here?" then came up during the result wait; its Yes/No gap lay on the
+    saved result OK point: clicked as the result, the board counted with no
+    reward, then clicked twice more and a pause."""
+
+    def test_a_late_place_dialog_is_not_taken_for_the_result(self):
+        game = JigsawGame(seed=53, pieces=[0] * 40, dialog_text=True, place_dialog=True,
+                          result_button=(400, 365))
+        for c in range(6):
+            for r in range(4):
+                if (c, r) not in {(5, 3), (5, 2), (5, 1)}:
+                    game.board.add((c, r))
+                    game.cell_figure[(c, r)] = (c + r) % 6
+        rig = Rig([game], {"jigsaw_completion_animation_wait": 0.3, "jigsaw_result_button_pos": [400, 365],
+                           "jigsaw_result_confirm_timeout": 3.0})
+        bot = rig.bots[0]
+        self.assertTrue(rig.run(lambda: game.placed >= 2, timeout=60), rig.logs[-12:])
+        game.hitch, game.dialog_delay = 0.8, 0.9      # the last piece: a stutter, its dialog late
+        self.assertTrue(rig.run(lambda: game.completed >= 1 and game.dialog is None, timeout=60), rig.logs[-12:])
+        time.sleep(1.0)
+        self.assertEqual(bot.boards_completed, 1, rig.logs[-12:])
+        self.assertFalse(any(p for _, p in rig.pauses), rig.logs[-12:])
+        self.assertIsNot(bot._place_dialog, False, "one stale reading taught 'no place dialog'")
 
 
 class ForeignDialogTests(unittest.TestCase):
@@ -705,12 +956,248 @@ class ForeignDialogTests(unittest.TestCase):
         self.assertEqual(game.invites_accepted, 0, "the invite was accepted")
         self.assertTrue(any("not the jigsaw's" in m for m in rig.logs), rig.logs[-12:])
 
+    def test_invites_one_after_another_while_other_windows_play(self):
+        # chaos run 2026-12-05 (4 windows): rounds came 7-14 s apart while
+        # the input lock went round the other windows, so invites and
+        # notices 2-3 s apart read as one dialog open for 30 s: a pause.
+        # Here another "window" holds the lock 3 s at a time (longer than
+        # the wait, as 7-14 s were to 30 s), and an invite is open 2 s of
+        # every 3: no single one stays up for the 2.5 s wait.
+        from utils import input_lock
+        game = JigsawGame(seed=47, dialog_text=True, place_dialog=True, invites=(5.0, 3.0, 2.0))
+        rig = Rig([game], {"jigsaw_foreign_dialog_wait": 2.5})
+        stop = threading.Event()
+
+        def other_window():
+            while not stop.is_set():
+                with input_lock:
+                    stop.wait(3.0)
+                stop.wait(0.4)
+        hog = threading.Thread(target=other_window, daemon=True)
+        hog.start()
+        try:
+            rig.run(lambda: game.invites_shown >= 9 or any(p for _, p in rig.pauses), timeout=90)
+        finally:
+            stop.set()
+            hog.join(5)
+        self.assertEqual(game.invites_accepted, 0, "an invite was accepted")
+        self.assertGreaterEqual(game.invites_shown, 9, rig.logs[-12:])
+        self.assertFalse(any("not the jigsaw's" in m and "paused" in m for m in rig.logs), rig.logs[-12:])
+        # some progress (how much depends on the load: the lock is shared)
+        self.assertGreaterEqual(game.placed + game.discarded, 1, rig.logs[-12:])
+
+    def _left_open_rig(self):
+        game = JigsawGame(seed=60, dialog_text=True, place_dialog=True)
+        rig = Rig([game])
+        bot = rig.bots[0]
+        game.dialog, game.dialog_at = "open", 0.0          # the crate's text is known
+        bot._own_texts["crate"] = [bot._text_mask()]
+        game.dialog = None
+        game.held, game.held_at = 0, 0.0                    # a piece in hand, drawn at the cursor
+        bot._current_cursor_relative = lambda: (620, 140)
+        bot._foreign_seen_at = -1e9                         # no invite seen for a long time
+        return game, bot
+
+    def test_an_invite_right_after_a_discard_click_is_not_taken_for_it(self):
+        # chaos round 8 (2026-12-05): an invite came 1 s after a discard
+        # click whose dialog text was not known yet, with no invite in the
+        # 30 s before: taken for the discard dialog left open, and accepted
+        game, bot = self._left_open_rig()
+        game.invite, game.invite_next = ("Lyria invites you to a party.", None), None
+        for kind in ("discard", "place", "crate"):
+            bot._asked = (kind, time.perf_counter() - 2.0)
+            self.assertFalse(bot._own_dialog(None), kind)
+
+    def test_a_notice_over_the_cursor_is_not_discarded_as_a_piece(self):
+        # chaos round 8 replay: a notice ("connection is unstable", OK) came
+        # over the crate dialog and the cursor; its colors were taken for an
+        # unknown piece and discarded, and an invite that came during that
+        # discard's dialog wait got the Yes
+        game = JigsawGame(seed=62, dialog_text=True, gives_pieces=False, stray_color=True)
+        rig = Rig([game])
+        bot = rig.bots[0]
+        right = []
+        click = game.click
+
+        def counting(x, y, button="left", *args, **kwargs):
+            if button == "right":
+                right.append((x, y))
+            return click(x, y, button, *args, **kwargs)
+        game.click = counting
+        look = bot._look_for_piece
+
+        def look_after_notice(*args, **kwargs):
+            bot._foreign_seen_at = time.perf_counter()     # someone else's dialog a moment ago
+            return look(*args, **kwargs)
+        bot._look_for_piece = look_after_notice
+        rig.run(lambda: sum("looking at the hand again" in m for m in rig.logs) >= 2
+                or any("discarding" in m.lower() for m in rig.logs), timeout=30)
+        self.assertEqual(right, [], rig.logs[-8:])
+        self.assertFalse(any("Discarding jigsaw piece" in m for m in rig.logs), rig.logs[-8:])
+
+    def test_the_first_invite_during_a_late_discard_wait_gets_no_yes(self):
+        # chaos round 10 (2026-12-06): colors at the cursor after a crate that
+        # gave nothing were discarded as an unknown piece, the right-click
+        # asked nothing, and the run's first guild invite came 1.4 s later,
+        # during the wait for a late discard dialog: it got the Yes (no
+        # foreign dialog seen before, the discard text not proven yet)
+        game = JigsawGame(seed=63, dialog_text=True, gives_pieces=False, stray_color=True)
+        rig = Rig([game])
+        bot = rig.bots[0]
+        click = game.click
+        armed = []
+
+        def invite_after_right_click(x, y, button="left", *args, **kwargs):
+            if button == "right" and not armed:
+                armed.append(True)
+                game.invites = (0.0, 10 ** 6, None)          # one invite, open until answered
+                game.invite_next = time.perf_counter() + 0.8
+            return click(x, y, button, *args, **kwargs)
+        game.click = invite_after_right_click
+        rig.run(lambda: game.invites_shown >= 1 and game.invite is None
+                or game.invites_accepted or any(p for _, p in rig.pauses), timeout=40)
+        self.assertTrue(armed, rig.logs[-8:])
+        self.assertEqual(game.invites_shown, 1, rig.logs[-8:])
+        self.assertEqual(game.invites_accepted, 0, "the invite got the discard's Yes")
+
+    def test_no_first_discard_yes_for_an_unrecognized_piece_with_invites_around(self):
+        game, bot = self._left_open_rig()
+        game.invite, game.invite_next = ("Lyria invites you to a party.", None), None
+        bot._foreign_seen_at = time.perf_counter() - 10.0     # an invite 10 s ago
+        self.assertFalse(bot._discard_dialog_ok(False))     # discarding something not recognized
+        self.assertTrue(bot._discard_dialog_ok(True))       # a recognized piece: as before
+        bot._foreign_seen_at = -1e9
+        self.assertTrue(bot._discard_dialog_ok(False))      # no invites around: as before
+
+    def test_a_late_place_question_left_open_is_the_bots_own(self):
+        # the place question hides the held piece: proof it is the game's
+        game, bot = self._left_open_rig()
+        game.dialog, game.dialog_at, game.pending_place = "place", 0.0, [(0, 0)]
+        bot._asked = ("place", time.perf_counter() - 2.0)
+        bot._placement_seen = False                         # the click's piece did not show up
+        self.assertTrue(bot._own_dialog(None))
+        bot._asked = ("discard", time.perf_counter() - 2.0)
+        self.assertFalse(bot._own_dialog(None))
+
+    def test_after_a_placement_landed_no_dialog_is_its_place_question(self):
+        # the piece is on the board, so none is drawn at the cursor anyway:
+        # an invite at the next round start is not a place question left open
+        game, bot = self._left_open_rig()
+        game.held = None
+        game.invite, game.invite_next = ("Lyria invites you to a party.", None), None
+        bot._asked = ("place", time.perf_counter() - 2.0)
+        bot._placement_seen = True
+        self.assertFalse(bot._own_dialog(None))
+
+    def test_the_foreign_wait_ends_when_an_own_dialog_shows_under_it(self):
+        # chaos round 8: a crate dialog came up, a guild invite covered it at
+        # once (Yes held back), the invite left, the crate dialog stayed:
+        # the same Yes button, so the wait went on for 30 s and paused
+        game, bot = self._left_open_rig()
+        game.held = None
+        bot._confirm_clear = bot._confirm_area()           # nothing open yet
+        game.dialog, game.dialog_at = "open", 0.0           # the bot's own crate dialog
+        bot.config["jigsaw_foreign_dialog_wait"] = 5.0
+        bot.running = True
+        bot._foreign_since = time.perf_counter()
+        t0 = time.perf_counter()
+        bot._watch_foreign_dialog()
+        self.assertLess(time.perf_counter() - t0, 2.0)
+        self.assertIsNone(bot._foreign_since)
+
+    def test_an_invite_during_the_rest_on_yes_is_not_accepted(self):
+        # chaos round 8 replay: the crate dialog's text was checked, then the
+        # cursor rested on Yes for 100 ms; an invite came up 6 ms after the
+        # check and got the press
+        game = JigsawGame(seed=61, dialog_text=True)
+        rig = Rig([game])
+        bot = rig.bots[0]
+        state = {"sent": False}
+        rest = bot._hover
+
+        def hover(*args, **kwargs):
+            rest(*args, **kwargs)     # the invite comes up at the end of the rest
+            if not state["sent"] and game.dialog == "open" and game._dialog_up():
+                state["sent"] = True
+                game.invite, game.invite_next = ("Lyria invites you to a party.", None), None
+        bot._hover = hover
+        rig.run(lambda: state["sent"] and game.invite is not None
+                and any("not the jigsaw's" in m for m in rig.logs), timeout=20)
+        self.assertTrue(state["sent"], rig.logs[-12:])
+        self.assertEqual(game.invites_accepted + game.invites_unseen_clicks, 0, "the invite got the Yes")
+
     def test_unknown_dialog_before_any_own_one_is_left_alone(self):
         # open before the bot has seen a dialog of its own: not known to be one
         game = JigsawGame(seed=44, dialog_text=True, invites=(0.0, 10 ** 6, None))
         rig = Rig([game], {"jigsaw_foreign_dialog_wait": 1.0})
         rig.run(lambda: any(p for _, p in rig.pauses), timeout=30)
         self.assertEqual(game.invites_accepted, 0, "the invite was accepted")
+
+
+class GameQuestionAfterBoardClickTests(unittest.TestCase):
+    """Chaos round 9 (2026-12-06, slow PC): the server refused a placement,
+    the piece came back on the cursor, and the bot's next board click came
+    out as the game's own "Discard this piece?". That text was not known
+    yet (no discard in the run), so it was waited out as someone else's
+    dialog: 30 s, then a pause. With the held piece hidden under it, it is
+    the game's: answered No, and the piece is played again."""
+
+    def test_the_games_discard_question_after_a_board_click_is_answered_no(self):
+        game = JigsawGame(seed=71, pieces=[0] * 60, dialog_text=True, place_dialog=True,
+                          hide_on_discard=True, stray_discard_on_board={4})
+        rig = Rig([game], {"jigsaw_foreign_dialog_wait": 3.0})
+        rig.run(lambda: game.placed >= 6 or any(p for _, p in rig.pauses), timeout=60)
+        self.assertEqual(game.stray_discard_dialogs, 1, rig.logs[-12:])
+        self.assertFalse(any(p for _, p in rig.pauses), rig.logs[-12:])
+        self.assertEqual(game.no_answers, 1, rig.logs[-12:])
+        self.assertEqual(game.discarded, 0, "the piece was discarded")
+        self.assertGreaterEqual(game.placed, 6, rig.logs[-12:])
+        self.assertEqual(game.errors, [])
+
+    def test_an_invite_after_a_board_click_is_not_answered(self):
+        # the piece is still drawn under an invite: not the game's question,
+        # nothing clicked on it (waited out as before)
+        game = JigsawGame(seed=72, pieces=[0] * 60, dialog_text=True, place_dialog=True)
+        rig = Rig([game])
+        self.assertTrue(rig.run(lambda: game.placed >= 2, timeout=60), rig.logs[-12:])
+        bot = rig.bots[0]
+        game.held, game.held_at = 0, 0.0
+        game.invite, game.invite_next = ("Lyria invites you to a party.", None), None
+        bot._asked = ("place", time.perf_counter() - 2.0)
+        bot._placement_seen = False
+        cursor = bot._parked_point() or (620, 140)
+        bot._current_cursor_relative = lambda: cursor
+        game.cursor = cursor
+        self.assertFalse(bot._answer_no_after_board_click())
+        self.assertEqual(game.invite_clicks, 0)
+
+
+class StaleDialogDrawnTests(unittest.TestCase):
+    """Chaos run 2026-12-06 (slow PC): an answered dialog stays drawn for a
+    while. The place click's "before" picture showed the crate's dialog,
+    that picture became the clear Confirm area, every dialog after it
+    looked like none, and a late "Discard this piece?" stayed open unseen:
+    no crate opened again. Still-drawn dialogs were also taken for dialogs
+    left open, and their Yes clicked on the world every round."""
+
+    def test_an_answered_dialog_still_drawn_is_waited_out(self):
+        game = JigsawGame(seed=81, pieces=[0] * 80, dialog_text=True, place_dialog=True, stale_dialog=0.5)
+        rig = Rig([game])
+        bot = rig.bots[0]
+        self.assertTrue(rig.run(lambda: game.placed >= 8, timeout=60), rig.logs[-12:])
+        self.assertFalse(any(p for _, p in rig.pauses), rig.logs[-12:])
+        self.assertFalse(any("left open" in m for m in rig.logs), rig.logs[-12:])
+        self.assertEqual(game.world_clicks, 0, "a Yes went to a dialog that was only still drawn")
+        time.sleep(0.7)
+        clear = dialog_watch.read_patch(game.grab, bot.confirm_button_pos)
+        self.assertLess(dialog_watch.difference(bot._confirm_clear, clear), dialog_watch.CHANGED,
+                        "a picture of a dialog was kept as the clear Confirm area")
+        # a dialog really left open is still seen
+        game.held, game.held_at = 0, 0.0
+        game.dialog, game.dialog_at = "discard", 0.0
+        bot.running = True          # checked directly: a stopped bot decides nothing
+        self.assertTrue(bot._stale_dialog_up())
+        bot.running = False
 
 
 class TwoWindowRoundTests(unittest.TestCase):

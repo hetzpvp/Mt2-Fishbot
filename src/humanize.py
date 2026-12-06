@@ -48,6 +48,10 @@ class Humanizer:
         # sets it to stop sending input the moment it is paused or stopped:
         # the gate raises, and the action is not sent.
         self.gate = None
+        # Keys: called right before a key goes down, after the wait for a
+        # focus switch to settle (None: always sent). False: the key is not
+        # sent (a bot stopped during that wait sends nothing new).
+        self.key_gate = None
 
     def _where(self, x, y) -> str:
         """'screen=(x,y) win=(x,y)' for the diagnostic log."""
@@ -184,18 +188,24 @@ class Humanizer:
 
     # ---------------- Keyboard ----------------
 
-    def key_press(self, key) -> None:
-        """Press a pynput key (no release). Pass-through; jitter belongs in surrounding sleeps."""
+    def key_press(self, key) -> bool:
+        """Press a pynput key (no release). Pass-through; jitter belongs in
+        surrounding sleeps. Returns False when the key was not sent (no
+        keyboard, or key_gate said no)."""
         if self.keyboard_controller is None:
             diag.log("ACTION", f"key_press {_key_label(key)} NOT SENT: no keyboard", tag=self.diag_tag, depth=1)
-            return
+            return False
         self._settle_for_keys()
+        if self.key_gate is not None and not self.key_gate():
+            diag.log("ACTION", f"key_press {_key_label(key)} NOT SENT: key gate", tag=self.diag_tag, depth=1)
+            return False
         if diag.ENABLED:
             diag.log("ACTION", f"key_press {_key_label(key)}", tag=self.diag_tag, depth=1)
         try:
             self.keyboard_controller.press(key)
         finally:
             note_key_event()
+        return True
 
     def key_release(self, key) -> None:
         if self.keyboard_controller is None:
@@ -215,13 +225,17 @@ class Humanizer:
             diag.log("ACTION", f"waited {waited * 1000:.0f} ms after the focus switch before the key",
                      tag=self.diag_tag, depth=2)
 
-    def tap_key(self, key, hold: float = 0.025) -> None:
-        """Press + release a key with a humanized hold duration when enabled."""
+    def tap_key(self, key, hold: float = 0.025) -> bool:
+        """Press + release a key with a humanized hold duration when enabled.
+        Returns False when the key was not sent (see key_press)."""
         if self.keyboard_controller is None:
             diag.log("ACTION", f"tap_key {_key_label(key)} NOT SENT: no keyboard", tag=self.diag_tag, depth=1)
-            return
+            return False
         held = random.uniform(hold * 0.7, hold * 1.6) if self.enabled else hold
         self._settle_for_keys()
+        if self.key_gate is not None and not self.key_gate():
+            diag.log("ACTION", f"tap_key {_key_label(key)} NOT SENT: key gate", tag=self.diag_tag, depth=1)
+            return False
         try:
             self.keyboard_controller.press(key)
             time.sleep(held)
@@ -235,6 +249,7 @@ class Humanizer:
         if diag.ENABLED:
             diag.log("ACTION", f"tap_key {_key_label(key)} held {held * 1000:.0f} ms via "
                                f"{type(self.keyboard_controller).__name__}", tag=self.diag_tag, depth=1)
+        return True
 
 
 # Module-level fallback singleton: used by call sites that don't yet have a

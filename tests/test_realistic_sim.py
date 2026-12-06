@@ -425,6 +425,34 @@ class CatchHandlingTests(unittest.TestCase):
         rx, ry, _, _ = bot._inventory_rect()
         self.assertTrue(box[0] <= sx - rx <= box[2] and box[1] <= sy - ry <= box[3], box)
 
+    def test_a_blinking_icon_read_while_off_is_not_a_free_slot(self):
+        """The flake of the test above, every time: the free slots are read
+        while a blinking icon is off. It read as free, and when it came back
+        it was a new item landing there."""
+        game = bench.realistic_game(seed=11)
+        bot, _logs = bench.make_bot(game, bench.realistic_config(game))
+        bot.running = True
+        blink = [slot for (page, slot), anim in game.animated.items() if page == 0 and anim == "blink"]
+        self.assertTrue(blink)
+        slot = blink[0]
+
+        def off():
+            return int(game.clock() * 2.5 + slot) % 3 == 0
+        deadline = time.perf_counter() + 3
+        while not off() and time.perf_counter() < deadline:
+            time.sleep(0.005)
+        self.assertTrue(off())
+        self.assertTrue(bot._page_has_space(None, []))
+        base = cv2.cvtColor(bot.capture_inventory_area(), cv2.COLOR_BGR2GRAY)
+        watch = bot._landing_slots_mask(base.shape)
+        for _ in range(25):                                     # two blink periods
+            time.sleep(0.1)
+            self.assertIsNone(bot._changed_box(base, bot.capture_inventory_area(), {}, watch))
+        sx, sy = game.slot_center(slot)
+        rx, ry, _, _ = bot._inventory_rect()
+        self.assertFalse(any(abs(x - (sx - rx)) < 12 and abs(y - (sy - ry)) < 12
+                             for x, y in bot._empty_slot_positions), "the blinking icon's slot counted as free")
+
     def test_a_covered_strip_is_still_an_overlay(self):
         """The Golden Tuna dialog hides the whole HUD: that is still told apart."""
         game, bot = self._bot()

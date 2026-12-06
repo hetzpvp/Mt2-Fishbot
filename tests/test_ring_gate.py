@@ -14,6 +14,7 @@ window.
 
 import json
 import os
+import threading
 import time
 import unittest
 
@@ -109,6 +110,23 @@ class KeyFocusTests(unittest.TestCase):
         start = time.perf_counter()
         h.tap_key("1", hold=0.001)
         self.assertGreaterEqual(keys.events[0][2] - start, utils.KEY_AFTER_SWITCH - 0.01)
+
+    def test_a_bot_stopped_during_the_focus_wait_sends_no_key(self):
+        # hard_sim SeveralClientsTests flake: a quick skip's CTRL+G checked
+        # "running", then waited for a fresh focus switch to settle; the bot
+        # was stopped meanwhile and the keys still went out 0.2 s later
+        keys = self.Keys()
+        h = Humanizer(enabled=False, keyboard_controller=keys)
+        running = [True]
+        h.key_gate = lambda: running[0]
+        utils.note_focus_switch()
+        threading.Timer(utils.KEY_AFTER_SWITCH / 3, lambda: running.__setitem__(0, False)).start()
+        self.assertFalse(h.key_press("g"))
+        self.assertFalse(h.tap_key("1", hold=0.001))
+        self.assertEqual(keys.events, [])
+        running[0] = True
+        self.assertTrue(h.tap_key("1", hold=0.001))
+        self.assertEqual([e[:2] for e in keys.events], [("down", "1"), ("up", "1")])
 
     def test_key_is_not_delayed_long_after_a_switch(self):
         keys = self.Keys()

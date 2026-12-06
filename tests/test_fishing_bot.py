@@ -798,6 +798,7 @@ class InventoryTests(unittest.TestCase):
         """A page counts as full only when two looks agree: leaving a page
         that still has room hides every later catch."""
         bot = self._bot()
+        bot._animated_slots[0] = []          # page already looked over for blinking icons: scripted looks only
         looks = iter([[], [(20, 20), (52, 20)]])
         bot._scan_empty_slots = lambda frame: next(looks)
         self.assertTrue(bot._page_has_space(self.empty))

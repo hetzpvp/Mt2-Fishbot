@@ -132,6 +132,13 @@ def run_session(rig_session, name, scenario, bots, timeout, until=None, during=N
         results = {slots[s]: r for s, r in by_slot.items()}
         for acc in list(rig_session.clients):
             rig_session.screenshot(acc, os.path.join(folder, f"end_{acc}.png"))
+        try:
+            # what each client itself believes at the end (jigsaw_state: a
+            # piece held while none is drawn blocks every crate click)
+            with open(os.path.join(folder, "end_ui.json"), "w") as f:
+                json.dump(rig_session.ui(report=True), f, indent=1)
+        except Exception as e:
+            print(f"end ui report failed: {e}")
         with open(os.path.join(folder, "bots.txt"), "w") as f:
             f.write(run.report())
         spikes = rig_session.net_log(started) if chaotic else []
@@ -146,11 +153,26 @@ def run_session(rig_session, name, scenario, bots, timeout, until=None, during=N
                        thread_errors=run.thread_errors, logged_errors=run.logged_errors,
                        chaos=chaos, net_spikes=spikes, seed=scenario.get("chaos_seed"))
     except Exception as e:
+        _keep_client_logs(rig_session, folder)
         try:
             rig_session.finish()
         except Exception:
             pass
         return Outcome(folder, results, final, applied, error=f"{type(e).__name__}: {e}")
+
+
+def _keep_client_logs(rig_session, folder):
+    """A failed session: the clients' supervisor logs and the pictures of
+    clients stuck before the game (the rig's next run overwrites them)."""
+    import glob
+    import shutil
+    try:
+        from rig import testrig
+        run = testrig().Rig(rig_session.instance).run_dir
+        for path in glob.glob(str(run / "*.log")) + glob.glob(str(run / "*.stuck*.png")):
+            shutil.copy(path, os.path.join(folder, "client_" + os.path.basename(path)))
+    except Exception as e:
+        print(f"keeping the client logs failed: {e}")
 
 
 def is_chaotic(scenario: dict) -> bool:

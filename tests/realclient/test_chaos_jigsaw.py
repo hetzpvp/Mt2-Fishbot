@@ -69,11 +69,21 @@ def test_keeps_playing(outcome, account):
 REWARDS = (83001, 83002, 83003)       # Golden Fish Chest S / M / L on the local server
 
 
+def _finished_at_the_end(bot) -> bool:
+    """The run stopped while the bot handled a finished board's result: the
+    reward is in, the count not yet (the bot counts a board after its
+    result; replay 2026-12-06: finished 9 s before the end)."""
+    texts = [s for _, s in bot.statuses]
+    last = max((i for i, s in enumerate(texts) if "Board complete" in s), default=None)
+    return last is not None and not any("crate" in s and s.startswith("Open ") for s in texts[last + 1:])
+
+
 @pytest.mark.parametrize("account", ["admin", "admin2", "admin3", "admin4"])
 def test_boards_counted_right(outcome, account):
     bot = outcome.bot(account)
     rewards = sum(outcome.total(account, v) for v in REWARDS)
-    assert rewards == bot.boards, f"{rewards} reward chests for {bot.boards} boards counted" + outcome.where(account)
+    allowed = {bot.boards, bot.boards + 1} if _finished_at_the_end(bot) else {bot.boards}
+    assert rewards in allowed, f"{rewards} reward chests for {bot.boards} boards counted" + outcome.where(account)
 
 
 @pytest.mark.parametrize("account", ["admin", "admin2", "admin3", "admin4"])

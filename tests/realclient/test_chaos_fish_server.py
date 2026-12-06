@@ -61,14 +61,15 @@ def test_keeps_fishing_through_refusals(outcome, account):
 
 @pytest.mark.parametrize("account", ["admin", "admin2"])
 def test_bait_follows_the_games(outcome, account):
-    # a refused or lost action may cost a worm without a game, never a game without one
-    cc.check_bait(outcome, account, 800, slack=3)
+    # a refused or lost action may cost a worm without a game; a game without
+    # one only with the bait of a lost game left on the rod (check_bait)
+    cc.check_bait(outcome, account, 800, slack=3, refused_uses=SERVER_CHAOS["refuse_pct"] / 100)
 
 
 def test_f_key_bait(outcome):
     # Paste only: a catch can be a Minnow, which adds to the Minnow count
     # (2 of them hid 2 used Paste in the chaos run of 2026-12-04)
-    cc.check_bait(outcome, "admin3", 400, vnums=(PASTE,), slack=3)
+    cc.check_bait(outcome, "admin3", 400, vnums=(PASTE,), slack=3, refused_uses=SERVER_CHAOS["refuse_pct"] / 100)
     # Minnow (F3/F4) only after the Paste ran out: a catch adds Minnow, none is taken from them
     assert outcome.total("admin3", MINNOW) >= 400, "Minnow used before the Paste ran out" + outcome.where("admin3")
 

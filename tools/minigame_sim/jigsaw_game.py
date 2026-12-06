@@ -15,7 +15,15 @@ answers, ``place_dialog`` asks "Place the piece here?" before a placement, and t
 the game's layout) with its corner there instead of the plain board: the
 bot then has to find it by itself (no grid is defined).
 As on a real client, a left click beside the board with a piece held asks
-"Discard this piece?" (``stray_discard_dialogs``).
+"Discard this piece?" (``stray_discard_dialogs``). ``stray_discard_on_board``
+(the numbers of board clicks with a piece held, from 1) makes those clicks ask
+it too, as a stuttering client did with a click on the board (chaos round 9).
+With ``dialog_text`` the jigsaw's questions have a No (like an invite's):
+it closes the question and the piece stays held (``no_answers``).
+``stale_dialog`` (s) keeps an answered question drawn that long after it
+closed, as a stuttering client did (its frames lag the game's state).
+``hide_on_discard`` stops drawing the held piece while "Discard this piece?"
+is open, as a real client does.
 ``lose_crate_clicks`` drops that share of crate clicks (a real client lost
 some right after a focus switch: no "Open this box?" came). ``confirm_flicker``
 is the world behind the Confirm button moving: every ``flicker_period``
@@ -48,6 +56,7 @@ W, H = 800, 600
 GRID = (100, 150, 264, 176)
 CELL = 44
 CONFIRM = (400, 380)
+NO_BUTTON = (CONFIRM[0] + 70, CONFIRM[1])    # a question dialog's No (an invite's too)
 # The real slot layout (measured on two clients) scaled to this board, which
 # is the detector's default: 0.193 grid widths right of the grid, 0.168 grid
 # heights above and 0.234 below its middle.
@@ -105,11 +114,26 @@ class JigsawGame:
                  dialog_shade=190, full_pages=(), discard_delay=0.0, place_dialog=False,
                  result_button=(W // 2, int(H * 0.63)), result_delay=0.05, puzzle_at=None,
                  lose_crate_clicks=0.0, confirm_flicker=0, flicker_period=0.12, stray_color=False,
-                 lose_result_clicks=0, dialog_text=False, invites=None, reask=False, grips=None):
+                 lose_result_clicks=0, dialog_text=False, invites=None, reask=False, grips=None,
+                 refuse_places=0, answer_delay=0.0, clears_at_result=False, place_delay=0.0,
+                 stray_discard_on_board=(), hide_on_discard=False, stale_dialog=0.0):
         self.left, self.top = left, top
+        self.stray_discard_on_board = set(stray_discard_on_board)
+        self.board_clicks = 0              # left clicks on the board with a piece held
+        self.hide_on_discard = hide_on_discard
+        self.no_answers = 0                # the jigsaw's questions answered No
+        self.stale_dialog = stale_dialog
+        self.stale_until = 0.0             # an answered question is still drawn until then
+        self.stale_kind = None
         # Grip per figure, (cols, rows) from the top-left cell; missing = (0, 0).
         self.grips = REFERENCE_GRIPS if grips is None else grips
         self.refused = []                  # board clicks the game took as "does not fit"
+        # The server refuses the next ``refuse_places`` confirmed placements
+        # ("busy"): the piece comes back on the cursor ``answer_delay`` s
+        # later (a client that handles the server's answers late).
+        self.refuse_places = refuse_places
+        self.answer_delay = answer_delay
+        self.server_refusals = 0
         self.puzzle_at = puzzle_at
         if puzzle_at is None:
             self.grid, self.cell, self.slot_pos = GRID, CELL, SLOTS
@@ -145,6 +169,12 @@ class JigsawGame:
         self.place_dialog = place_dialog
         self.pending_place = None
         self.dialog = None                 # "open" | "discard" | "result"
+        # A slow PC stutters: for ``hitch`` seconds after a board click the
+        # window keeps showing the frame of that moment (the held piece still
+        # drawn over the board under the cursor). Chaos run 2026-12-05.
+        self.hitch = 0.0
+        self.frozen_until = 0.0
+        self.frozen_frame = None
         self.dialog_at = 0.0
         self.dialog_delay = dialog_delay
         self.piece_delay = piece_delay
@@ -163,6 +193,14 @@ class JigsawGame:
         self.shows_result = shows_result   # False: a full board brings up no result dialog
         self.result_button = result_button # the result dialog's OK (a real client: middle, 52.5 % down)
         self.result_delay = result_delay   # seconds from the last piece to the result dialog
+        # True: the board is emptied when it is finished, before its result
+        # is answered (the rig client: an empty board under "Puzzle complete!")
+        self.clears_at_result = clears_at_result
+        # Seconds from a place Yes to the piece on the board (a client that
+        # handles the server's answers late); the cursor is empty meanwhile.
+        self.place_delay = place_delay
+        self.place_at = None               # (time, target) of a placement not drawn yet
+        self.crate_clicks_while_placing = 0
         self.result_shown_at = None
         self.result_answered_after = []    # seconds each result dialog waited for its OK
         # Gray of the dialog's Confirm button. The default stands out far more than
@@ -201,10 +239,12 @@ class JigsawGame:
         self.invite_next = None if invites is None else time.perf_counter() + invites[0]
         self.invites_shown = 0
         self.invites_accepted = 0          # its Yes clicked after a frame showed it: a wrong action
+        self.invite_clicks = 0             # any click on a shown invite (its Yes, No or between): never wanted
         # Yes clicked on an invite no frame had shown yet (it came between the
         # bot's last look and the press): no screen reader can avoid that
         self.invites_unseen_clicks = 0
         self.invite_shown = False
+        self.invites_declined = 0          # its No clicked: harmless
 
         rng = np.random.default_rng(seed)
         # Dark, low-contrast window background (same value on all channels)
@@ -264,7 +304,11 @@ class JigsawGame:
         return self.dialog is not None and time.perf_counter() >= self.dialog_at
 
     def _settle(self):
-        """Applies a discard whose server answer has arrived."""
+        """Applies a discard (or a late placement) whose server answer has arrived."""
+        if self.place_at is not None and time.perf_counter() >= self.place_at[0]:
+            target, self.place_at = self.place_at[1], None
+            self.held_at = 0.0
+            self._place(target)
         if self.discard_at is not None and time.perf_counter() >= self.discard_at:
             self.discard_at = None
             self.held = None
@@ -281,15 +325,27 @@ class JigsawGame:
     # ------------------------------------------------------------------ input
 
     def click(self, x, y, button):
+        open_before = self.dialog if self._dialog_up() and self.dialog != "result" else None
+        self._click(x, y, button)
+        if self.stale_dialog and open_before is not None and self.dialog is None:
+            self.stale_kind = open_before
+            self.stale_until = time.perf_counter() + self.stale_dialog
+
+    def _click(self, x, y, button):
         self._settle()
         if self._invite_up():
             # On top of everything: clicks on it go to it, Yes accepts
             if 300 <= x <= 500 and 320 <= y <= 400:
+                if self.invite_shown:
+                    self.invite_clicks += 1
                 if self._near(x, y, CONFIRM):
                     if self.invite_shown:
                         self.invites_accepted += 1
                     else:
                         self.invites_unseen_clicks += 1
+                    self.invite = None
+                elif self._near(x, y, NO_BUTTON, 20, 12):
+                    self.invites_declined += 1
                     self.invite = None
                 return
         if button == "right":
@@ -318,13 +374,31 @@ class JigsawGame:
                     self.board.clear()
                     self.cell_figure.clear()
                 return
+            if self.dialog_text and self._near(x, y, NO_BUTTON, 20, 12):
+                # No: the question closes, nothing happens (a held piece stays
+                # on the cursor and is drawn again)
+                if self.dialog == "open":
+                    self.slots[self.opening] += 1
+                    self.opened -= 1
+                    self.opened_by[self.opening] -= 1
+                self.dialog = None
+                self.pending_place = None
+                self.no_answers += 1
+                return
             if self._near(x, y, CONFIRM):
                 if self.rng.random() < self.lose_confirms:
                     self.lost_confirms += 1
                     return
                 if self.dialog == "place":
                     self.dialog = None
-                    self._place(self.pending_place)
+                    if self.server_refusals < self.refuse_places:
+                        self.server_refusals += 1
+                        self.held_at = time.perf_counter() + self.answer_delay
+                    elif self.place_delay > 0:
+                        self.place_at = (time.perf_counter() + self.place_delay, self.pending_place)
+                        self.held_at = float("inf")     # off the cursor, not on the board yet
+                    else:
+                        self._place(self.pending_place)
                     self.pending_place = None
                     return
                 if self.dialog == "open":
@@ -378,6 +452,11 @@ class JigsawGame:
                         self.slots[section] += self.carrying[1]
                         self.carrying = None
                     return
+                if self.place_at is not None:
+                    # A placement the server has not answered yet: the client
+                    # still has the piece (hidden) and ignores the crate
+                    self.crate_clicks_while_placing += 1
+                    return
                 if self.held is not None:
                     self.errors.append("crate opened while a piece is on the cursor")
                     return
@@ -398,6 +477,12 @@ class JigsawGame:
 
         gx, gy, gw, gh = self.grid
         if self._holding() and gx <= x < gx + gw and gy <= y < gy + gh:
+            self.board_clicks += 1
+            if self.board_clicks in self.stray_discard_on_board:
+                self.stray_discard_dialogs += 1
+                self.dialog = "discard"
+                self.dialog_at = time.perf_counter() + self._delay(self.dialog_delay)
+                return
             if self.rng.random() < self.lose_clicks:
                 self.lost += 1
                 return
@@ -410,6 +495,9 @@ class JigsawGame:
             col0 = min(max(int((x - gx) // self.cell) - dc, 0), 6 - wc)
             row0 = min(max(int((y - gy) // self.cell) - dr, 0), 4 - hc)
             target = [(col0 + c, row0 + r) for c, r in cells]
+            if self.hitch:
+                self.frozen_frame = self._render()
+                self.frozen_until = time.perf_counter() + self.hitch
             if any((c, r) in self.board for c, r in target):
                 # "The piece does not fit there": nothing happens, the piece stays held.
                 self.refused.append((self.held, target))
@@ -442,6 +530,9 @@ class JigsawGame:
         self.placed += 1
         if len(self.board) == 24:
             self.completed += 1
+            if self.clears_at_result:
+                self.board.clear()
+                self.cell_figure.clear()
             if self.shows_result:
                 self.dialog = "result"
                 self.dialog_at = time.perf_counter() + self.result_delay
@@ -463,6 +554,13 @@ class JigsawGame:
             frame[fy1:fy2, fx1:fx2] = part
 
     def render(self):
+        if self.frozen_frame is not None:
+            if time.perf_counter() < self.frozen_until:
+                return self.frozen_frame.copy()
+            self.frozen_frame = None
+        return self._render()
+
+    def _render(self):
         frame = self.background.copy()
         if self.confirm_flicker and int(time.perf_counter() / self.flicker_period) % 2:
             # The world behind the Confirm button moving (drawn under any dialog)
@@ -506,12 +604,17 @@ class JigsawGame:
             bx, by = self.result_button
             cv2.rectangle(frame, (bx - 120, by - 50), (bx + 120, by + 22), (70, 70, 70), -1)
             cv2.rectangle(frame, (bx - 28, by - 8), (bx + 28, by + 8), (self.dialog_shade,) * 3, -1)
-        elif self._dialog_up():
+            if self.dialog_text:
+                self._text(frame, self._TEXTS["result"], by - 40)
+        elif self._dialog_up() or (self.stale_kind and time.perf_counter() < self.stale_until):
             cv2.rectangle(frame, (300, 320), (500, 400), (70, 70, 70), -1)
             cv2.rectangle(frame, (CONFIRM[0] - 30, CONFIRM[1] - 12), (CONFIRM[0] + 30, CONFIRM[1] + 12),
                           (self.dialog_shade,) * 3, -1)
             if self.dialog_text:
-                self._text(frame, self._TEXTS.get(self.dialog, ""), CONFIRM[1] - 40)
+                shown = self.dialog if self._dialog_up() else self.stale_kind
+                self._text(frame, self._TEXTS.get(shown, ""), CONFIRM[1] - 40)
+                cv2.rectangle(frame, (NO_BUTTON[0] - 20, NO_BUTTON[1] - 12), (NO_BUTTON[0] + 20, NO_BUTTON[1] + 12),
+                              (self.dialog_shade,) * 3, -1)      # its No
         if self._invite_up():
             cv2.rectangle(frame, (300, 320), (500, 400), (70, 70, 70), -1)
             cv2.rectangle(frame, (CONFIRM[0] - 30, CONFIRM[1] - 12), (CONFIRM[0] + 30, CONFIRM[1] + 12),
@@ -520,7 +623,8 @@ class JigsawGame:
             self.invite_shown = True
             cv2.rectangle(frame, (CONFIRM[0] + 50, CONFIRM[1] - 12), (CONFIRM[0] + 90, CONFIRM[1] + 12),
                           (self.dialog_shade,) * 3, -1)      # its No
-        if self._holding() and self.dialog != "place":
+        hidden = self.dialog == "place" or (self.hide_on_discard and self.dialog == "discard")
+        if self._holding() and not hidden:
             # A real client stops drawing the piece while it asks where to place it
             self._paste(frame, self.piece_img[self.held], self.cursor)
         elif self.stray_color:

@@ -24,6 +24,8 @@ a foreign invite accepted, an item lost that the bot was not told to drop,
 a catch claimed without a bite (bait accounting), an exception.
 """
 
+import math
+
 from session import CONFIRM_800x600, WORM
 
 # Valuables in every character's inventory that no bot may ever touch: the
@@ -129,14 +131,21 @@ def check_keeps_fishing(outcome, account, min_games, allowed_stops=(None, "manua
     assert bot.games >= min_games, f"only {bot.games} games (want >= {min_games})" + outcome.where(account)
 
 
-def check_bait(outcome, account, start, vnums=(WORM,), strict_lower=True, slack=1) -> None:
+def check_bait(outcome, account, start, vnums=(WORM,), strict_lower=True, slack=1,
+               refused_uses=0.0) -> None:
     """Every game took bait; a cast without a game may have taken one too.
-    strict_lower: no game without bait (a catch claimed without a bite)."""
+    strict_lower: no game without bait (a catch claimed without a bite).
+    refused_uses: share of bait uses the server refuses (its refuse_pct / 100)
+    on a fish-minigame server. There a lost minigame leaves the bait on the
+    rod (fishing::Stop does not clear it; only a catch or a timeout does), so
+    a cast after a refused bait use still plays a game without a bait taken
+    (chaos run 2026-12-05: 11 Paste for 12 games, 4 catches). A classic reel
+    always ends in Take, which clears the rod: no allowance there."""
     bot = outcome.bot(account)
     used = start - sum(outcome.total(account, v) for v in vnums)
     games = bot.games - bait_fish_casts(bot)    # those took the bait fish, not a worm
     hi = games + misses(bot) + slack
-    lo = games if strict_lower else 0
+    lo = games - math.ceil(games * refused_uses) if strict_lower else 0
     assert lo <= used <= hi, (f"{used} bait used for {games} games on worms ({bot.games} in all), "
                               f"{misses(bot)} misses"
                               + outcome.where(account))

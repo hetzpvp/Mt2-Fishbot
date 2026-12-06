@@ -532,6 +532,7 @@ class FishingBot:
         )
         self.human.diag_tag = self.diag_tag
         self.human.window_rect = getattr(window_manager, "get_window_rect", None)
+        self.human.key_gate = lambda: self.running     # a stopped bot sends no new key
         
         # Inventory strip. Its rectangle comes from the configured page tabs
         # (see _inventory_rect); these two describe the strip used when no
@@ -567,6 +568,7 @@ class FishingBot:
         # Empty slot tracking for inventory management
         self._empty_slot_positions = []  # Ordered (inv_x, inv_y) of empty slots on current page
         self._current_inv_page = 0       # Current inventory page index (0-based)
+        self._animated_slots = {}        # page -> [(inv_x, inv_y)]: icons that come and go, never "free"
         self._full_doubts = 0            # "page full" readings in a row that were not believed
 
         # Timing cache — read from config once per session in play_game(), never inside loops
@@ -2206,6 +2208,51 @@ class FishingBot:
             diag.log("STATE", f"{len(freed)} slot(s) marked occupied read as empty again: released {sorted(freed)}",
                      tag=self.diag_tag)
 
+    # The first read of a page's free slots: this many looks this far apart.
+    # An icon that blinks (drawn only part of the time) reads as a free slot
+    # while it is off, and then as a new item landing there when it comes
+    # back (realistic sim: off 0.4 s of every 1.2 s; the free-slot watch
+    # took it for a catch whenever the page was read in that 0.4 s).
+    _BLINK_LOOKS = 4
+    _BLINK_LOOK_GAP = 0.3
+
+    def _read_free_slots(self, frame: np.ndarray) -> list:
+        """The page's empty slots in ``frame``, without the slots of icons
+        that come and go. The first read of each page looks a few more times
+        (_BLINK_LOOKS, ~1 s once per page) to find those."""
+        slots = self._scan_empty_slots(frame)
+        page = self._current_inv_page
+        if page not in self._animated_slots and self.running and slots:
+            reads = [slots]
+            for _ in range(self._BLINK_LOOKS - 1):
+                time.sleep(self._BLINK_LOOK_GAP)
+                if not self.running:
+                    break
+                reads.append(self._scan_empty_slots(self.capture_inventory_area()))
+            if len(reads) == self._BLINK_LOOKS:
+                def everywhere(p):
+                    return all(any(abs(p[0] - q[0]) < 12 and abs(p[1] - q[1]) < 12 for q in r) for r in reads)
+                seen = []
+                for r in reads:
+                    for p in r:
+                        if not any(abs(p[0] - q[0]) < 12 and abs(p[1] - q[1]) < 12 for q in seen):
+                            seen.append(p)
+                flicker = [p for p in seen if not everywhere(p)]
+                # Everything at once (a tooltip, a dialog over the strip) is
+                # not an animation: read the page again next time.
+                if len(flicker) <= max(2, len(seen) // 3):
+                    self._animated_slots[page] = flicker
+                    if flicker:
+                        diag.log("DECISION", f"page {page + 1}: {len(flicker)} slot(s) empty only part of the "
+                                             f"time (animated icons), never counted as free: {flicker}",
+                                 tag=self.diag_tag)
+                slots = [p for p in reads[-1] if everywhere(p)] if page in self._animated_slots else reads[-1]
+        flicker = self._animated_slots.get(page) or []
+        if flicker:
+            slots = [p for p in slots
+                     if not any(abs(p[0] - q[0]) < 12 and abs(p[1] - q[1]) < 12 for q in flicker)]
+        return slots
+
     def _page_has_space(self, frame: Optional[np.ndarray] = None, expected: Optional[list] = None) -> bool:
         """Re-reads the empty slots of the visible inventory page.
 
@@ -2221,11 +2268,11 @@ class FishingBot:
         in a row before it is believed."""
         if frame is None:
             frame = self.capture_inventory_area()
-        slots = self._scan_empty_slots(frame)
+        slots = self._read_free_slots(frame)
         if not slots and self.running:
             diag.log("DECISION", "page reads as full: looking again in 0.15s", tag=self.diag_tag)
             time.sleep(0.15)   # a tooltip or an item in flight may have covered the slots
-            slots = self._scan_empty_slots(self.capture_inventory_area())
+            slots = self._read_free_slots(self.capture_inventory_area())
         diag.log("DECISION", f"page {self._current_inv_page + 1}: {len(slots)} empty slots read, "
                              f"{len(expected) if expected else 0} expected, doubts={self._full_doubts}",
                  tag=self.diag_tag)
@@ -3178,6 +3225,19 @@ class FishingBot:
                 return
             self._mark_occupied(inv_x, inv_y)
 
+    def _drop_place_covered(self, grab, points) -> Optional[str]:
+        """Before the ground click of a drop: does anything already cover a
+        button point (``points``: (point, baseline) pairs, the baselines read
+        before the pickup)? What it is, or None."""
+        self.capture.invalidate()
+        for pt, base in points:
+            if pt is None or base is None:
+                continue
+            diff = dialog_watch.difference(base, dialog_watch.read_patch(grab, pt))
+            if diff is not None and diff >= dialog_watch.CHANGED:
+                return f"the area at {tuple(pt)} changed by {diff:.0f}"
+        return None
+
     _CONFIRM_RETRIES = 1      # Confirm clicks sent again while the dialog still shows
     _DROP_EMPTY_WAIT = 1.0    # longest wait for the slot to empty after Confirm
 
@@ -3224,6 +3284,20 @@ class FishingBot:
 
         # 2. Onto the ground; then rest the cursor over the slot, so the item
         #    it may still carry covers neither button area while they are read.
+        #    Not while something already covers a button's place: someone
+        #    else's dialog (chaos round 12: a guild invite up 0.36 s before
+        #    the ground click took that click, and then the drop's Yes).
+        covered = self._drop_place_covered(grab, ((drop_pt, base_drop), (confirm_pt, base_confirm)))
+        if covered and self._in_cast_window and self._minigame_showing():
+            state["bitten"] = True
+            put_back("the minigame opened")
+            return
+        if covered:
+            diag.log("DECISION", f"drop {fish_name}: {covered} before the ground click -> someone else's "
+                                 f"dialog, item put back", tag=self.diag_tag)
+            put_back("a dialog was already open where the drop dialog shows")
+            self._drop_failed("a dialog was already open where the drop dialog shows.")
+            return
         click_at(ground_screen, settle=False)
         self.human.move_to(*slot_screen)
         # Every item, every time: the ground click may open Drop / Sell, or
@@ -3271,6 +3345,16 @@ class FishingBot:
                     "ground. Check both." if drop_pt else
                     "nothing changed at the Confirm point after a fish was dropped on the ground. Check "
                     "Confirm, and set Drop / Sell if your client asks drop or sell first.")
+            return
+        # The game takes the item off the cursor when it asks about the drop
+        # (it waits in the dialog). Still on the cursor: the ground click hit
+        # someone else's dialog that opened just before it, and that is what
+        # showed at the button (chaos round 12, a guild invite).
+        if item_held(False, wait=0.3) is True:
+            diag.log("DECISION", f"drop {fish_name}: a dialog showed but the item is still on the cursor -> "
+                                 f"not the drop's, no Yes", tag=self.diag_tag)
+            put_back("a dialog showed, but the item was still on the cursor (someone else's dialog?)")
+            self._drop_failed("a dialog showed, but the item was still on the cursor.")
             return
         state["dialog"] = True
         if held:
@@ -4046,16 +4130,20 @@ class FishingBot:
             if not self.running or self.paused or not self._focus():
                 return False
             self.human.sleep(self._t_key_set)
+            if not self.running:
+                return False    # stopped during the wait: nothing new goes out
             # Through the humanizer: it waits for a fresh focus switch to
             # settle and stamps each event, so no other window takes the
             # focus before the releases have arrived (utils.KEY_FLUSH).
             held = []
             try:
                 self._ctrl_down = True
-                self.human.key_press(Key.ctrl)
+                if not self.human.key_press(Key.ctrl):
+                    return False
                 held.append(Key.ctrl)
                 self.human.sleep(self._t_key_hold)
-                self.human.key_press(key)
+                if not self.human.key_press(key):
+                    return False    # stopped: Ctrl alone is released below, the key not sent
                 held.append(key)
                 self.human.sleep(self._t_key_hold)
             finally:
@@ -4217,14 +4305,25 @@ class FishingBot:
                     return False
                 self._verify_capture()
                 self.human.sleep(self._t_key_set)
+                if not self.running:
+                    return False    # stopped during the wait: nothing new goes out
 
                 if fish_bait is None:
-                    self.human.tap_key(game_key(bait_key), hold=self._t_key_hold)
+                    # Held like the cast: a tap inside one long frame is lost
+                    # on a slow client (chaos run 2026-12-05, 12-20 FPS with
+                    # stalls: the bait went on the rod for 4 casts of 20,
+                    # the rest cast without bait, no bite came, and the full
+                    # bait key was taken for empty).
+                    if not self.human.tap_key(game_key(bait_key), hold=self._cast_hold()):
+                        return False
                     if self.on_status_update:
                         self.on_status_update(f"[W{self.bot_id+1}] Pressed key {bait_key}")
                     self.human.sleep(self._t_interkey)
+                    if not self.running:
+                        return False    # stopped after the bait: no cast
 
-                self.human.tap_key(game_key(self.config.get('cast_key', 'space')), hold=self._cast_hold())
+                if not self.human.tap_key(game_key(self.config.get('cast_key', 'space')), hold=self._cast_hold()):
+                    return False
                 if self.on_status_update:
                     self.on_status_update(f"[W{self.bot_id+1}] Cast fishing line")
             except Exception as e:
@@ -4467,8 +4566,11 @@ class FishingBot:
                 if not self.running or not self._focus():
                     return False
                 self.human.sleep(self._t_key_set)
+                if not self.running:
+                    return False    # stopped during the wait: nothing new goes out
 
-                self.human.tap_key(game_key(key), hold=self._t_key_hold if hold is None else hold)
+                if not self.human.tap_key(game_key(key), hold=self._t_key_hold if hold is None else hold):
+                    return False
 
                 if description and self.on_status_update:
                     self.on_status_update(f"[W{self.bot_id+1}] {description}")
@@ -5214,7 +5316,7 @@ class FishingBot:
                 self.on_status_update(f"[W{self.bot_id+1}] Inventory scan: found {found_count} existing items (ignoring)")
 
             # Detect empty slots on current page
-            self._empty_slot_positions = self._scan_empty_slots(inventory_frame)
+            self._empty_slot_positions = self._read_free_slots(inventory_frame)
             if self.on_status_update:
                 self.on_status_update(f"[W{self.bot_id+1}] Found {len(self._empty_slot_positions)} empty inventory slots")
 
@@ -5635,7 +5737,7 @@ class FishingBot:
 
             # Final empty-slot scan after all items have been handled
             inventory_frame = self.capture_inventory_area()
-            self._empty_slot_positions = self._scan_empty_slots(inventory_frame)
+            self._empty_slot_positions = self._read_free_slots(inventory_frame)
             if self.on_status_update:
                 self.on_status_update(
                     f"[W{self.bot_id+1}] Startup: {len(self._empty_slot_positions)} empty slots on this page")
