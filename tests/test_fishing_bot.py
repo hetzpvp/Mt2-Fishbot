@@ -350,7 +350,7 @@ class PageSwitchTests(unittest.TestCase):
         item = cv2.imread(os.path.join(ROOT, "assets", "fishing", "Carp_living.jpg"))
         screen.fill(3, 7, item)                                       # page 4 looks unlike page 3
         bot, _mouse, _logs = make_inventory_bot(screen)
-        bot._PAGE_WAIT_TIMEOUT = 0.3
+        bot._PAGE_WAIT_TIMEOUT = 0.6     # well apart from the fixed wait below (a loaded suite: 0.257 s)
         bot._inventory_rect()        # the grid is found once (at the start of a real run)
         for page in (2, 3):
             self.assertTrue(bot._goto_page(screen.TABS[page]))
@@ -358,7 +358,7 @@ class PageSwitchTests(unittest.TestCase):
         clicks = len(screen.tab_clicks)
         t0 = time.perf_counter()
         self.assertTrue(bot._goto_page(screen.TABS[4], settle=0.05))  # fixed wait from now on
-        self.assertLess(time.perf_counter() - t0, 0.25)
+        self.assertLess(time.perf_counter() - t0, 0.4)                # not the 0.6 s timeout
         self.assertEqual(len(screen.tab_clicks), clicks + 1)
         screen.render()
         self.assertEqual(screen.page, 3)
@@ -772,11 +772,12 @@ class InventoryTests(unittest.TestCase):
 
     def test_no_extra_wait_without_a_catch(self):
         bot = self._bot()
+        bot._CATCH_EXTRA_WAIT = 2.0      # far from the plain wait (~0.5 s, 0.84 s on a loaded suite)
         self.appear_at = None
         start = time.perf_counter()
         match, _ = bot._find_new_item(allow_extra=False)
         self.assertIsNone(match)
-        self.assertLess(time.perf_counter() - start, 0.8)
+        self.assertLess(time.perf_counter() - start, 1.6)   # the extra wait would make it 2.4 s
 
     def test_item_already_present_is_found_by_full_scan(self):
         bot = self._bot()

@@ -672,6 +672,105 @@ class SlowDialogTests(unittest.TestCase):
         self.assertFalse(any(p for _, p in rig.pauses), rig.logs[-12:])
         self.assertEqual(game.errors, [])
 
+    def test_a_crate_dialog_later_than_the_wait_is_not_clicked_away(self):
+        """Release tests 2026-12-06 (the test above under load): the crate's
+        dialog came after the bot's wait, and the next round's crate click
+        asked again from the start, three rounds in a row, and the bot
+        paused. Every dialog here comes after the wait."""
+        game = JigsawGame(seed=52, reask=True, dialog_text=True)
+        rig = Rig([game], {"jigsaw_dialog_wait_timeout": 0.3, "jigsaw_late_dialog_wait": 0.5})
+        # dialogs on time at first (their text is learned), then the client turns slow
+        slow_from = []
+
+        def until():
+            if not slow_from and game.placed >= 2:
+                game.dialog_delay = (1.0, 1.3)
+                slow_from.append(game.placed)
+            return bool(slow_from) and game.placed >= slow_from[0] + 4 or any(p for _, p in rig.pauses)
+        self.assertTrue(rig.run(until, timeout=120), rig.logs[-12:])
+        placed = slow_from[0]
+        self.assertFalse(any(p for _, p in rig.pauses), rig.logs[-12:])
+        self.assertGreaterEqual(game.placed, placed + 4, rig.logs[-12:])
+        self.assertEqual(game.errors, [])
+
+    def test_a_scene_that_moved_behind_confirm_is_not_a_dialog(self):
+        """Real-client release tests 2026-12-06: the view changed during a
+        round (camera zoomed, the character in another place), the area
+        behind the Confirm button stayed a dialog's worth from its clear
+        look, and the bot waited 30 s for "a dialog that is not the
+        jigsaw's", clicked Yes on the world twice and paused."""
+        game = JigsawGame(seed=53, dialog_text=True, scene_change_after=2)
+        rig = Rig([game], {"jigsaw_foreign_dialog_wait": 6.0})
+
+        def until():
+            return game.placed >= 7 or any(p for _, p in rig.pauses)
+        self.assertTrue(rig.run(until, timeout=60), rig.logs[-12:])
+        self.assertTrue(game.scene_changed)
+        self.assertFalse(any(p for _, p in rig.pauses), rig.logs[-12:])
+        self.assertGreaterEqual(game.placed, 7, rig.logs[-12:])
+        self.assertEqual(game.world_clicks, 0, rig.logs[-12:])
+        self.assertEqual(game.errors, [])
+
+    def test_the_character_changing_behind_confirm_is_not_a_dialog(self):
+        """Real-client release tests 2026-12-06, twice: the character behind
+        the Confirm point came out of its fishing pose (only ~15 % of the
+        window changed), the area stayed 40 from its clear look, and the bot
+        took it for a dialog: Yes on the world, a 30 s wait, a pause."""
+        game = JigsawGame(seed=54, dialog_text=True, scene_change_after=2,
+                          scene_change_area=(CONFIRM[0] - 70, CONFIRM[1] - 90, 160, 170))
+        rig = Rig([game], {"jigsaw_foreign_dialog_wait": 6.0})
+
+        def until():
+            return game.placed >= 7 or any(p for _, p in rig.pauses)
+        self.assertTrue(rig.run(until, timeout=60), rig.logs[-12:])
+        self.assertTrue(game.scene_changed)
+        self.assertFalse(any(p for _, p in rig.pauses), rig.logs[-12:])
+        self.assertGreaterEqual(game.placed, 7, rig.logs[-12:])
+        self.assertEqual(game.world_clicks, 0, rig.logs[-12:])
+        self.assertEqual(game.errors, [])
+
+    def test_waiting_for_the_one_shape_that_fits_is_not_a_misread_board(self):
+        """Real-client release tests 2026-12-06: two single cells left that
+        only one shape closes; the solver skipped every other shape 12 times
+        in a row and the bot paused, as if the board were misread. Here the
+        solver skips 16 pieces in a row on a board with 6 cells left."""
+        mask = 0b111111110101000011111111
+        game = JigsawGame(seed=55, pieces=[1, 2, 4, 5] * 10)
+        game.board = {(a >> 2, a & 3) for a in range(24) if mask & ((1 << 23) >> a)}
+        game.cell_figure = {cell: 4 for cell in game.board}
+        rig = Rig([game], {})
+        skips = []
+
+        class WaitingSolver(GreedySolver):
+            def solve(self, state):
+                if len(skips) < 16:
+                    skips.append(1)
+                    return SKIP_ACTION
+                return super().solve(state)
+        jigsaw_module.get_solver = lambda: WaitingSolver()
+
+        def until():
+            return game.placed >= 1 or any(p for _, p in rig.pauses)
+        self.assertTrue(rig.run(until, timeout=120), rig.logs[-12:])
+        self.assertEqual(len(skips), 16)
+        self.assertFalse(any(p for _, p in rig.pauses), rig.logs[-12:])
+        self.assertGreaterEqual(game.placed, 1, rig.logs[-12:])
+
+    def test_pieces_that_fit_nowhere_still_pause(self):
+        # a board read with 12 single cells empty (a misread): no shape but
+        # the single cell fits anywhere, and none comes
+        mask = 0
+        for c in range(6):
+            for r in range(4):
+                if (c + r) % 2:
+                    mask |= (1 << 23) >> (c * 4 + r)
+        game = JigsawGame(seed=56, pieces=[1, 2, 4, 5] * 6)
+        game.board = {(a >> 2, a & 3) for a in range(24) if mask & ((1 << 23) >> a)}
+        game.cell_figure = {cell: 4 for cell in game.board}
+        rig = Rig([game], {"jigsaw_max_consecutive_discards": 6})
+        self.assertTrue(rig.run(lambda: any(p for _, p in rig.pauses), timeout=120), rig.logs[-12:])
+        self.assertTrue(any("in a row were discarded" in m for m in rig.logs), rig.logs[-12:])
+
     def _last_piece_late(self, last_dialog):
         """A board one piece short of full on a slow-dialog client:
         ``last_dialog(game)`` gives the last piece's dialog delay (and may
@@ -1293,7 +1392,8 @@ class ResultDialogTests(unittest.TestCase):
     waited 3 s and then watched a point 80 px lower for 13 s."""
 
     def _finish_board(self, **game_options):
-        game = JigsawGame(pieces=[0] * 40, result_delay=1.2, **game_options)   # single cells only
+        game_options.setdefault("result_delay", 1.2)
+        game = JigsawGame(pieces=[0] * 40, **game_options)   # single cells only
         game.board = {(c, r) for c in range(6) for r in range(4)} - {(5, 3), (4, 3)}
         game.cell_figure = {cell: 4 for cell in game.board}
         rig = Rig([game], {"jigsaw_post_complete_wait": 0.3})
@@ -1306,6 +1406,59 @@ class ResultDialogTests(unittest.TestCase):
         self.assertEqual(len(game.result_answered_after), 1, rig.logs[-12:])
         self.assertLess(game.result_answered_after[0], 0.6)
         self.assertEqual(rig.bots[0].boards_completed, 1)
+
+    def test_a_button_seen_before_the_result_does_not_leave_the_result_open(self):
+        # release tests 2026-12-06: something with a button came up beside
+        # the board's result before the result did; the bot clicked it, saw
+        # the result still up with its OK elsewhere, and left it open (the
+        # next round took it for an invite and paused)
+        # the OK 40 px right of Confirm, as on the real client
+        game, rig = self._finish_board(decoy_at_result=(560, 470, 1.0), dialog_text=True,
+                                       result_button=(CONFIRM[0] + 40, CONFIRM[1] - 6))
+        self.assertGreaterEqual(game.decoy_clicks, 1, "the test did not lure the bot")
+        self.assertEqual(len(game.result_answered_after), 1, rig.logs[-12:])
+        self.assertEqual(rig.bots[0].boards_completed, 1)
+        self.assertFalse(any(p for _, p in rig.pauses), rig.logs[-12:])
+
+    def test_the_world_changing_with_the_result_does_not_hide_it(self):
+        # release tests 2026-12-06: the character changed pose as the board's
+        # result came; the result and the world made one changed area too
+        # large to be a dialog, a patch of the world was clicked as its OK,
+        # and the result was left open
+        game, rig = self._finish_board(scene_change_after=2, dialog_text=True,
+                                       result_button=(CONFIRM[0] + 40, CONFIRM[1] - 6))
+        self.assertTrue(game.scene_changed)
+        self.assertEqual(len(game.result_answered_after), 1, rig.logs[-12:])
+        self.assertEqual(rig.bots[0].boards_completed, 1)
+        self.assertEqual(game.world_clicks, 0, rig.logs[-12:])
+        self.assertFalse(any(p for _, p in rig.pauses), rig.logs[-12:])
+
+    def test_a_board_cleared_before_it_was_read_full_is_counted(self):
+        # release tests 2026-12-06 (test_reference_grip): the last piece
+        # finished the board, the game cleared it at once, the bot read an
+        # empty board instead of a full one, took the board as unfinished and
+        # left its result open (the next round took it for an invite: pause)
+        game, rig = self._finish_board(clears_at_result=True, result_delay=0.3, dialog_text=True,
+                                       result_button=(440, 400))
+        self.assertEqual(rig.bots[0].boards_completed, 1, rig.logs[-12:])
+        self.assertEqual(len(game.result_answered_after), 1, rig.logs[-12:])
+        self.assertFalse(any(p for _, p in rig.pauses), rig.logs[-12:])
+
+    def test_a_result_look_saved_beside_the_shared_ok_point_still_counts(self):
+        # release tests 2026-12-06: the windows share the learned OK point
+        # (399, 319), one window had clicked and saved the result's look at
+        # (399, 321); its open result was then not recognized (a pause)
+        game, rig = self._finish_board(dialog_text=True, result_button=(440, 400))
+        bot = rig.bots[0]
+        game.dialog, game.dialog_at = "result", 0.0
+        time.sleep(0.1)
+        bot._remember_result_look((440, 402))
+        self.assertTrue(bot._looks_like_result((440, 400)))
+        self.assertTrue(bot._result_button_at((440, 400)))
+        game.dialog = None
+        time.sleep(0.1)
+        self.assertFalse(bot._looks_like_result((440, 400)))
+        self.assertFalse(bot._looks_like_result((470, 400)))   # a look saved elsewhere says nothing
 
     def test_ok_lower_down_still_works(self):
         game, rig = self._finish_board()
@@ -1330,7 +1483,7 @@ class ResultDialogTests(unittest.TestCase):
         saved, searches = [], []
         bot.on_setting_learned = lambda key, value: saved.append((key, value))
         pick = bot._pick_result_button
-        bot._pick_result_button = lambda *a: (searches.append(game.completed), pick(*a))[1]
+        bot._pick_result_button = lambda *a, **k: (searches.append(game.completed), pick(*a, **k))[1]
         click = game.click
 
         def click_and_refill(x, y, button):
@@ -1395,7 +1548,7 @@ class ResultDialogTests(unittest.TestCase):
         bot._result_points = lambda: []           # nothing saved yet when the crates were opened
         searched = []
         real_pick = bot._pick_result_button
-        bot._pick_result_button = lambda *a: searched.append(1) or real_pick(*a)
+        bot._pick_result_button = lambda *a, **k: searched.append(1) or real_pick(*a, **k)
         self.assertTrue(rig.run(lambda: game.completed >= 1 and game.dialog is None and game.placed >= 4,
                                 timeout=60), rig.logs[-12:])
         self.assertLess(game.result_answered_after[0], 0.6)
@@ -1415,6 +1568,65 @@ class ResultDialogTests(unittest.TestCase):
         self.assertEqual(rig.pauses, [], rig.logs[-12:])
         self.assertEqual(game.errors, [])
 
+
+    def test_a_lost_ok_click_that_leaves_the_button_pressed_is_clicked_again(self):
+        # release tests 2026-12-06: after an OK click the game did not take,
+        # the second click was refused as "not the result" and the open
+        # result led to a pause
+        game = JigsawGame(pieces=[0] * 40, result_delay=0.3, result_button=(CONFIRM[0] + 40, CONFIRM[1] - 6),
+                          lose_result_clicks=1, pressed_after_lost=True, dialog_text=True)
+        game.board = {(c, r) for c in range(6) for r in range(4)} - {(5, 3), (4, 3)}
+        game.cell_figure = {cell: 4 for cell in game.board}
+        rig = Rig([game], {"jigsaw_post_complete_wait": 0.3})
+        self.assertTrue(rig.run(lambda: game.completed >= 1 and game.dialog is None and game.placed >= 4,
+                                timeout=60), rig.logs[-12:])
+        self.assertEqual(game.lost_result_clicks, 1)
+        self.assertEqual(len(game.result_answered_after), 1, rig.logs[-12:])
+        self.assertFalse(any(p for _, p in rig.pauses), rig.logs[-12:])
+        self.assertEqual(game.errors, [])
+
+    def test_a_lost_ok_click_on_a_button_lit_under_the_cursor_is_clicked_again(self):
+        # release tests 2026-12-06 (test_top_left_grip): the first OK click
+        # was lost; for the second the cursor stood on the button, lit by the
+        # game, its look 43 from the one saved: "not the result", not
+        # clicked. The next round's clear picture of the OK spot was taken
+        # with the result still up, so the result was never seen as left
+        # open: taken for an invite, a pause.
+        game = JigsawGame(pieces=[0] * 40, result_delay=0.3, result_button=(CONFIRM[0] + 40, CONFIRM[1] - 6),
+                          lose_result_clicks=1, hover_lit=60, dialog_text=True)
+        game.board = {(c, r) for c in range(6) for r in range(4)} - {(5, 3), (4, 3)}
+        game.cell_figure = {cell: 4 for cell in game.board}
+        rig = Rig([game], {"jigsaw_post_complete_wait": 0.3})
+        self.assertTrue(rig.run(lambda: game.completed >= 1 and game.dialog is None and game.placed >= 4,
+                                timeout=60), rig.logs[-12:])
+        self.assertEqual(game.lost_result_clicks, 1)
+        self.assertEqual(len(game.result_answered_after), 1, rig.logs[-12:])
+        self.assertFalse(any(p for _, p in rig.pauses), rig.logs[-12:])
+        self.assertEqual(game.errors, [])
+
+    def test_a_result_left_open_into_the_next_round_is_still_seen(self):
+        # release tests 2026-12-06: both OK clicks lost, the result open when
+        # the next round took its clear picture of the OK spot: the result
+        # matched that picture, was not seen as left open, and was taken
+        # for an invite (a pause). With the OK point saved, and found on screen
+        # (not saved yet: saved once the result is seen gone).
+        ok = (CONFIRM[0] + 40, CONFIRM[1] - 6)
+        for saved in (True, False):
+            with self.subTest(saved=saved):
+                game = JigsawGame(pieces=[0] * 40, result_delay=0.3, result_button=ok,
+                                  lose_result_clicks=2, hover_lit=60, dialog_text=True)
+                game.board = {(c, r) for c in range(6) for r in range(4)} - {(5, 3), (4, 3)}
+                game.cell_figure = {cell: 4 for cell in game.board}
+                config = {"jigsaw_post_complete_wait": 0.3, "jigsaw_foreign_dialog_wait": 6}
+                if saved:
+                    config["jigsaw_result_button_pos"] = list(ok)
+                rig = Rig([game], config)
+                self.assertTrue(rig.run(lambda: game.completed >= 1 and game.dialog is None and game.placed >= 6,
+                                        timeout=60), rig.logs[-12:])
+                self.assertEqual(game.lost_result_clicks, 2)
+                self.assertEqual(len(game.result_answered_after), 1, rig.logs[-12:])
+                self.assertFalse(any(p for _, p in rig.pauses), rig.logs[-12:])
+                self.assertEqual(game.errors, [])
 
 class PlacementPointTests(unittest.TestCase):
     """Where the bot clicks to place a piece. A client takes the cell under

@@ -324,6 +324,11 @@ class JigsawBot:
         self._check_hand: Optional[Tuple[int, int]] = None  # look for a held piece here before the next crate
         self._crate_confirm_baseline: Optional[np.ndarray] = None  # confirm area before the last crate click
         self._confirm_clear: Optional[np.ndarray] = None   # confirm area last seen with no dialog up
+        self._clear_scene: Optional[np.ndarray] = None     # the whole window then, small and gray (_scene_moved)
+        self._clear_scene_at = -1e9
+        self._board_look = None         # (mean, std, spread) of the dialogs' board, learned from the crate's dialog
+        self._board_candidate = None    # ... as seen on the last crate dialog, kept once a piece came
+        self._last_window_bgr: Optional[np.ndarray] = None   # the frame _gray_window last read
         self._hand_rounds = 0           # rounds played from the hand since the last crate
         self._no_answers = 0            # game questions answered No since a placement last landed
         self._crate_yes_at: Optional[float] = None      # when the last crate's Yes was pressed
@@ -385,6 +390,7 @@ class JigsawBot:
         self._result_before: Optional[np.ndarray] = None   # gray window before the last piece of a board
         self._learned_result_point: Optional[Tuple[int, int]] = None   # where the result OK was found last
         self._result_look = None        # (OK point, its patch, its message line) when the bot last clicked it
+        self._result_look_at = 0.0      # when that look was taken
         self._stale_dialog_rounds = 0   # rounds in a row that found a dialog still open before a crate
         # Message lines of the bot's own dialogs ("Open this box?", the
         # discard and place questions), learned the first time each came
@@ -726,6 +732,7 @@ class JigsawBot:
                 if parked is not None and self._cursor_over_confirm_area():
                     self._park_cursor(parked)
                 self._confirm_clear = self._confirm_area()
+                self._keep_clear_scene(force=True)
             self._first_round = False
             if self._foreign_dialog_open():
                 # Someone else's dialog over the Confirm button: nothing is
@@ -874,8 +881,7 @@ class JigsawBot:
                 # What the result button's place looks like with no dialog up
                 # and the cursor parked as it will be after the last placement.
                 if not self.dry_run:
-                    self._result_baseline = {point: dialog_watch.read_patch(self._dialog_grab, point)
-                                             for point in self._result_points()} or None
+                    self._result_baseline = self._clear_result_baseline()
                 cursor_rel = self._open_crate_and_confirm(crate.center, crate.section)
                 if not self.running:
                     return
@@ -898,13 +904,17 @@ class JigsawBot:
                         # through a relog). The next round looks for it and
                         # plays it before trying a crate again.
                         self._check_hand = self._current_cursor_relative()
+                    self._end_round_hold()
+                    if self._crate_dialog_seen is False and self.running and not self.paused \
+                            and self._watch_for_late_crate_dialog():
+                        # it opened after all, only late: not a crate that did not open
+                        self._no_dialog_rounds = max(0, self._no_dialog_rounds - 1)
                     limit = int(self.config.get("jigsaw_max_unopened_crates", 3))
                     if limit > 0 and self._no_dialog_rounds >= limit:
                         self._no_dialog_rounds = 0
                         self._pause("the crate did not open (no \"Open this box?\" came) several times in a "
                                     "row — check that nothing covers the puzzle window and the Confirm "
                                     "coordinate, then resume")
-                    self._end_round_hold()
                     time.sleep(action_delay)
                     continue
                 self._no_dialog_rounds = 0
@@ -1079,9 +1089,15 @@ class JigsawBot:
                 elif completes_board and not self._last_placement_matched:
                     # "Something changed", not the predicted board: complete
                     # only if the board really reads full now.
+                    # An empty board after a well filled one was finished and
+                    # already cleared (release tests 2026-12-06: cleared
+                    # before the first read, the result left open and taken
+                    # for an invite, a pause).
                     check = self._read_board()
-                    completes_board = check.grid_found and check.board_mask == FULL_BOARD_MASK
-                    diag.log("DECISION", f"placement not matched exactly: board complete={completes_board}",
+                    cleared = check.board_mask == 0 and bin(grid.board_mask).count("1") >= 12
+                    completes_board = check.grid_found and (check.board_mask == FULL_BOARD_MASK or cleared)
+                    diag.log("DECISION", f"placement not matched exactly: board complete={completes_board}"
+                                         f"{' (cleared)' if completes_board and cleared else ''}",
                              tag=self.diag_tag)
             elif decision.action == "place":
                 placed_ok = True
@@ -1093,9 +1109,16 @@ class JigsawBot:
             elif decision.action == "discard" and empty_cells <= 4 and not self._suspect_mask:
                 pass   # waiting for a piece that fits the last cells: normal play
             else:
-                self._discard_streak += 1
+                # Few cells left: waiting for the one shape that closes them
+                # is normal play (real-client release tests 2026-12-06: two
+                # single cells that only one shape closes, 12 skips in a row,
+                # a pause on a board read right). Such a skip counts a third:
+                # a misread board still pauses, only later; a board read
+                # with more cells empty pauses as before.
+                near_end = decision.action == "discard" and empty_cells <= 8 and not self._suspect_mask
+                self._discard_streak += (1.0 / 3.0) if near_end else 1
                 limit = int(self.config.get("jigsaw_max_consecutive_discards", 12))
-                if self.running and not self.paused and limit > 0 and self._discard_streak >= limit:
+                if self.running and not self.paused and limit > 0 and self._discard_streak >= limit - 1e-6:
                     self._discard_streak = 0
                     self._pause(f"{limit} pieces in a row were discarded — check that the board is read "
                                 f"correctly (grid alignment, nothing covering the puzzle)")
@@ -1291,6 +1314,32 @@ class JigsawBot:
         # Let the game redraw the piece at the cursor before anyone looks.
         time.sleep(max(0.04, float(self.config.get("timing_cursor_settle", 0.008))))
         self.capture.invalidate()
+
+    def _watch_for_late_crate_dialog(self) -> bool:
+        """No "Open this box?" came in time: watch the Confirm area a little
+        longer (mouse let go) before the next round clicks a crate again. On
+        a client whose dialogs come late and start over at every crate click,
+        clicking again just before it shows put it off once more, three
+        rounds in a row, and paused the bot (release tests 2026-12-06). A
+        dialog that shows is the last round's, confirmed by the next round's
+        left-open check. True: a dialog showed."""
+        if self.dry_run or self.confirm_button_pos is None or self._confirm_clear is None:
+            return False
+        grace = max(0.0, float(self.config.get("jigsaw_unopened_crate_grace", 1.5)))
+        end = time.perf_counter() + grace
+        seen = 0
+        while self.running and not self.paused and time.perf_counter() < end:
+            diff = dialog_watch.difference(self._confirm_clear,
+                                           dialog_watch.read_patch(self._dialog_grab, self.confirm_button_pos))
+            # dialog-sized, twice in a row: the world moving behind Confirm
+            # (up to ~18) is not a dialog
+            seen = seen + 1 if diff is not None and diff >= dialog_watch.DIALOG else 0
+            if seen >= 2:
+                diag.log("DECISION", f"the crate's dialog came late (Confirm area changed by {diff:.0f}): the "
+                                     f"next round answers it", tag=self.diag_tag)
+                return True
+            time.sleep(0.05)
+        return False
 
     def _late_piece_wait(self) -> float:
         """How much longer to look for a piece that has not shown after the
@@ -2265,6 +2314,10 @@ class JigsawBot:
         # there, and a confirm on no dialog is a click into the game world.
         up = dialog_watch.still_up(self._dialog_grab, self.confirm_button_pos, baseline,
                                    what=self._YES_LOOK, owner=self.bot_id)
+        if up and self._yes_drawn() is False:
+            # changed, but no Yes button in it: the world behind Confirm
+            # (a second "Yes" there would make the character walk)
+            up = False
         diag.log("DECISION", f"no piece after the crate: confirm area change {change} -> dialog "
                              f"{'still up: confirm again' if up else 'not up: no second confirm'}",
                  tag=self.diag_tag)
@@ -2286,6 +2339,11 @@ class JigsawBot:
         drift = dialog_watch.confirm(self.confirm_button_pos, self._crate_dialog_as, owner=self.bot_id,
                                      as_what=self._YES_LOOK)
         self._crate_dialog_as = None
+        if self._board_candidate is not None:
+            if self._board_look is None:
+                diag.log("STATE", f"dialog board look learned: {tuple(round(v, 1) for v in self._board_candidate)}",
+                         tag=self.diag_tag)
+            self._board_look, self._board_candidate = self._board_candidate, None
         if drift is not None and drift >= dialog_watch.SAME_DIALOG / 2:
             diag.log("STATE", f"Yes dialog look at {self.confirm_button_pos} relearned, {drift:.1f} from the last one",
                      tag=self.diag_tag)
@@ -2570,6 +2628,136 @@ class JigsawBot:
                                      f"a dialog was still drawn there, not taken as clear", tag=self.diag_tag)
                 return
         self._confirm_clear = baseline
+        self._keep_clear_scene()
+
+    # The world moved behind the Confirm button (the camera or the character):
+    # most of the window changed, where a dialog changes one panel.
+    _SCENE_SCALE = 4            # the window is kept at 1/4 size
+    _SCENE_PIXEL = 30           # gray change of one (small) pixel that counts
+    _SCENE_SHARE = 0.4          # share of the window changed: the scene moved, not a dialog
+
+    def _small_scene(self) -> Optional[np.ndarray]:
+        gray = self._gray_window()
+        if gray is None:
+            return None
+        k = self._SCENE_SCALE
+        return cv2.resize(gray, (max(1, gray.shape[1] // k), max(1, gray.shape[0] // k)),
+                          interpolation=cv2.INTER_AREA)
+
+    def _keep_clear_scene(self, force: bool = False) -> None:
+        """The whole window as it is while the Confirm area is clear (a dialog
+        that is up now changes one panel of it, which does not matter).
+        Renewed at most every few seconds: one capture."""
+        if self.dry_run:
+            return
+        now = time.perf_counter()
+        if not force and now - self._clear_scene_at < 5.0:
+            return
+        scene = self._small_scene()
+        if scene is not None:
+            self._clear_scene, self._clear_scene_at = scene, now
+
+    def _scene_moved(self) -> bool:
+        """Did most of the window change since the Confirm area was last seen
+        clear? Then what differs at Confirm is the world (the camera turned
+        or zoomed, the character moved), not a dialog: real-client release
+        tests 2026-12-06, the view changed during a round, the area behind
+        Confirm stayed 35 from its clear look, and the bot waited 30 s for a
+        "dialog that is not the jigsaw's", clicked "Yes" on the world twice
+        and paused. A dialog changes one panel (an invite ~20 % of an
+        800x600 window), the world moving most of it."""
+        ref = self._clear_scene
+        if ref is None:
+            return False
+        now = self._small_scene()
+        if now is None or now.shape != ref.shape:
+            return False
+        share = float((cv2.absdiff(now, ref) > self._SCENE_PIXEL).mean())
+        moved = share >= float(self.config.get("jigsaw_scene_moved_share", self._SCENE_SHARE))
+        diag.log("DECISION", f"window changed by {share:.0%} since Confirm was last clear: "
+                             f"{'the scene moved, not a dialog' if moved else 'not the whole scene'}",
+                 tag=self.diag_tag)
+        return moved
+
+    def _board_points(self) -> List[Tuple[int, int]]:
+        """Points on a question dialog's board around the Confirm point: left
+        of its Yes, and between its message and its buttons."""
+        if self.confirm_button_pos is None:
+            return []
+        cx, cy = self.confirm_button_pos
+        return [(int(cx) - 60, int(cy)), (int(cx), int(cy) - 26)]
+
+    def _board_patch_stats(self, point: Tuple[int, int]):
+        w, h = dialog_watch.PATCH
+        try:
+            patch = self._dialog_grab(int(point[0]) - w // 2, int(point[1]) - h // 2, w, h)
+        except Exception:
+            diag.exc("dialog board patch", tag=self.diag_tag)
+            return None
+        return dialog_watch.board_stats(patch)
+
+    def _read_board_look(self):
+        """The board of the dialog up now (the crate's): the smoothest of the
+        board points, if it looks like a board at all (gray, even)."""
+        best = None
+        for point in self._board_points():
+            stats = self._board_patch_stats(point)
+            if stats is None or stats[2] > 15.0 or stats[1] > 25.0:
+                continue
+            if best is None or stats[1] < best[1]:
+                best = stats
+        return best
+
+    def _board_drawn(self) -> Optional[bool]:
+        """Is a dialog's board drawn around the Confirm point (the look
+        learned from the crate's dialog)? None: not learned yet."""
+        if self.dry_run or self._board_look is None:
+            return None
+        return any(dialog_watch.board_like(self._board_patch_stats(p), self._board_look)
+                   for p in self._board_points())
+
+    def _yes_drawn(self) -> Optional[bool]:
+        """Is a Yes button drawn at the Confirm point (the look learned from
+        the crate's dialog; every question of the game has the same one)?
+        None: not learned yet."""
+        if self.dry_run or self.confirm_button_pos is None:
+            return None
+        return dialog_watch.drawn(self._dialog_grab, self.confirm_button_pos, what=self._YES_LOOK,
+                                  owner=self.bot_id)
+
+    def _relearn_clear_after_scene_move(self) -> bool:
+        """Something reads as a dialog over Confirm: is it the world behind
+        Confirm that changed? No Yes button is drawn there (or, before its
+        look is learned, most of the window changed), no proven text of the
+        jigsaw's is there and it is not the board's result: then the area as
+        it is now is the clear one. True: relearned."""
+        mask = self._text_mask()
+        if mask is not None and np.count_nonzero(mask) >= self._TEXT_MIN_PIXELS and self._own_texts:
+            known = [m for v in self._own_texts.values() for m in v]
+            if min(self._text_distance(mask, m) for m in known) < self._SAME_TEXT:
+                return False        # one of the jigsaw's own questions: really left open
+        if self._board_drawn():
+            return False            # a dialog's board is there (the result, a notice, an invite)
+        yes = self._yes_drawn()
+        if yes is None:
+            if not self._scene_moved():
+                return False
+        elif yes:
+            return False            # a question with its Yes there: a dialog
+        else:
+            diag.log("DECISION", "the change over Confirm has no Yes button in it: not a question",
+                     tag=self.diag_tag)
+        if self._result_dialog_left_open():
+            return False            # the board's result, handled by the round
+        area = self._confirm_area()
+        if area is None:
+            return False
+        self._confirm_clear = area
+        self._keep_clear_scene(force=True)
+        self._stale_settled_at = -1e9
+        diag.log("DECISION", "the world behind Confirm changed (scene moved): its look now is the clear one",
+                 tag=self.diag_tag)
+        return True
 
     def _stale_dialog_up(self) -> bool:
         """Is a dialog still open over the Confirm button before a crate is
@@ -2606,6 +2794,8 @@ class JigsawBot:
                 return False
         if not self.running:
             return False    # stopped while waiting: nothing is decided (or clicked) now
+        if self._relearn_clear_after_scene_move():
+            return False
         self._stale_settled_at = time.perf_counter()
         return True
 
@@ -3393,6 +3583,7 @@ class JigsawBot:
         prev_patch = {point: None for point in baselines}
         prev_gray = None
         last_pick = None
+        missed = []         # found-on-screen points whose click left the result up
         # Without a shipped template there is no button to search the whole
         # window for, and with neither a set OK point nor a picture of the
         # window from before the board was finished there is nothing to see.
@@ -3434,7 +3625,7 @@ class JigsawBot:
                     # No saved OK point (or nothing came up there): found on
                     # screen, whatever dialog came up, wherever.
                     gray = self._gray_window()
-                    pick = self._pick_result_button(before, gray, prev_gray)
+                    pick = self._pick_result_button(before, gray, prev_gray, skip=missed)
                     prev_gray = gray
                     lp.set("seen", pick)
                     if pick is not None and last_pick is not None \
@@ -3476,7 +3667,16 @@ class JigsawBot:
                         time.sleep(poll_interval)
                         continue
                     if target != configured and ok_pos is None and before is not None:
-                        self._check_result_gone(before, target)
+                        if not self._check_result_gone(before, target, skip=missed):
+                            # The result is still up with its button elsewhere
+                            # (the point found came up before the result did:
+                            # release tests 2026-12-06, a click beside the
+                            # dialog, the result left open and taken for an
+                            # invite next round): looked for again, that point
+                            # left out, with every check of this loop
+                            missed.append(target)
+                            last_pick = None
+                            continue
                     elif target in baselines:
                         self._check_result_gone_at(target, baselines[target])
                     time.sleep(float(self.config.get("jigsaw_action_delay", 0.08)))
@@ -3551,6 +3751,23 @@ class JigsawBot:
                 diag.exc("result OK point: window size", tag=self.diag_tag)
         return point
 
+    def _clear_result_baseline(self) -> Optional[Dict[Tuple[int, int], np.ndarray]]:
+        """The OK points' look with no dialog up, taken before a crate. A
+        result still drawn there (left open) keeps the picture from before:
+        taken with the result up, the result would match it and never be
+        seen as left open (release tests 2026-12-06: taken for an invite,
+        a pause)."""
+        old = self._result_baseline or {}
+        fresh = {}
+        for point in self._result_points():
+            before = old.get(point)
+            if before is not None and dialog_watch.still_up(self._dialog_grab, point, before) \
+                    and self._looks_like_result(point):
+                fresh[point] = before
+            else:
+                fresh[point] = dialog_watch.read_patch(self._dialog_grab, point)
+        return fresh or None
+
     def _result_points(self) -> List[Tuple[int, int]]:
         """The player's OK point for the result dialog (jigsaw_result_button_pos),
         watched as a patch; empty when it is not set: the dialog is then
@@ -3571,11 +3788,13 @@ class JigsawBot:
         self.capture.invalidate()
         frame = self.capture_full_window()
         if frame is None or frame.ndim != 3:
+            self._last_window_bgr = None
             return None
+        self._last_window_bgr = frame
         return cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
 
     def _pick_result_button(self, before: np.ndarray, gray: Optional[np.ndarray],
-                            prev: Optional[np.ndarray]) -> Optional[Tuple[int, int]]:
+                            prev: Optional[np.ndarray], skip=()) -> Optional[Tuple[int, int]]:
         """The result dialog's OK, found as a dialog that came up anywhere in
         the window since ``before`` (dialog_watch.find_dialogs). Nothing about
         its place is assumed (diag 20261122_082918: the OK was 80 px from
@@ -3591,7 +3810,11 @@ class JigsawBot:
             gx, gy, gw, gh = (int(v) for v in bounds)
             puzzle = (gx - 8, gy - 8, gw + 16, gh + 16)   # the board, where its "complete" effect plays
         buttons = []
-        for (x, y, w, h), found in dialog_watch.find_dialogs(before, gray, prev):
+        board = None
+        bgr = self._last_window_bgr
+        if self._board_look is not None and bgr is not None and bgr.shape[:2] == gray.shape[:2]:
+            board = dialog_watch.board_blocks(bgr, self._board_look)
+        for (x, y, w, h), found in dialog_watch.find_dialogs(before, gray, prev, board=board):
             if puzzle is not None:
                 px, py, pw, ph = puzzle
                 ix = max(0, min(x + w, px + pw) - max(x, px))
@@ -3599,6 +3822,8 @@ class JigsawBot:
                 if ix * iy > 0.5 * w * h:
                     continue
             buttons.extend(found)
+        # points clicked already without closing the result
+        buttons = [b for b in buttons if not any(abs(b[0] - m[0]) <= 8 and abs(b[1] - m[1]) <= 8 for m in skip)]
         if not buttons:
             return None
         learned = self._learned_result_point
@@ -3624,34 +3849,50 @@ class JigsawBot:
             sizes["jigsaw_result_button_pos"] = [int(w), int(h)]
             self._learn_setting("position_window_sizes", sizes)
 
-    def _check_result_gone(self, before: np.ndarray, point: Tuple[int, int]) -> None:
+    def _check_result_gone(self, before: np.ndarray, point: Tuple[int, int], skip=()) -> bool:
         """After the OK click: the dialog gone means the button was the OK
-        (remembered for the next board); still there, it is clicked once more."""
-        deadline = time.perf_counter() + float(self.config.get("jigsaw_result_gone_timeout", 1.2))
-        clear = 0
-        while self.running and time.perf_counter() < deadline:
+        (remembered for the next board); still there, it is clicked once more.
+        False: the result is still up with a button somewhere else (the
+        caller looks for it again).
+        Gone means no dialog anywhere for jigsaw_result_gone_hold seconds,
+        not just two looks: release tests 2026-12-06, a panel that was not
+        the result got the click and went away by itself, the result came
+        0.2 s later, and the panel's place was taken for the OK."""
+        timeout = float(self.config.get("jigsaw_result_gone_timeout", 1.2))
+        hold = float(self.config.get("jigsaw_result_gone_hold", 0.8))
+        deadline = time.perf_counter() + timeout
+        clear_since = None
+        while self.running:
+            now = time.perf_counter()
+            if now >= deadline and (clear_since is None or now - clear_since >= hold):
+                break
             time.sleep(0.1)
-            pick = self._pick_result_button(before, self._gray_window(), None)
-            # Gone means no dialog anywhere, twice: another button still seen
-            # is the dialog still up (real run 2026-11-26: the click missed the
-            # OK, the finder then saw the real OK, and the missed point was
-            # saved as the OK for every later board and run).
-            clear = clear + 1 if pick is None else 0
-            if clear >= 2:
-                # It was the OK: kept, and only that spot is watched from now on
-                self._learned_result_point = point
-                self._learn_setting("jigsaw_result_button_pos", [int(point[0]), int(point[1])])
-                self._remember_result_size()
-                return
-            if pick is not None and pick != point:
+            pick = self._pick_result_button(before, self._gray_window(), None, skip=skip)
+            # Another button still seen is the dialog still up (real run
+            # 2026-11-26: the click missed the OK, the finder then saw the
+            # real OK, and the missed point was saved as the OK for every
+            # later board and run).
+            if pick is None:
+                if clear_since is None:
+                    clear_since = time.perf_counter()
+                if time.perf_counter() - clear_since >= hold:
+                    # It was the OK: kept, and only that spot is watched from now on
+                    self._learned_result_point = point
+                    self._learn_setting("jigsaw_result_button_pos", [int(point[0]), int(point[1])])
+                    self._remember_result_size()
+                    return True
+                continue
+            clear_since = None
+            if pick != point:
                 diag.log("DECISION", f"result dialog still up after the click at {point} (a button at {pick}): "
-                                     "not learned", tag=self.diag_tag)
-                return
+                                     "not learned, looked for again", tag=self.diag_tag)
+                return False
         if self.running:
             diag.log("DECISION", f"result dialog still up after the OK click at {point}: clicking again",
                      tag=self.diag_tag)
             self._click_window_point(point, "Confirm jigsaw result (again)", park_at=self._parked_point(),
                                      guard=lambda: not self._on_foreign_yes(point) and self._looks_like_result(point))
+        return True
 
     def _check_result_gone_at(self, point: Tuple[int, int], baseline: np.ndarray) -> None:
         """After the OK click at the saved OK point: still dialog-sized there
@@ -3681,7 +3922,18 @@ class JigsawBot:
                     return point
                 diag.log("DECISION", f"something is open at the result OK {point}, but it does not look like "
                                      "the result dialog the bot confirmed: not clicked there", tag=self.diag_tag)
+        # Where the bot last clicked a result, its point not saved yet (it is
+        # saved once the result is seen gone): recognized by its look alone.
+        # Release tests 2026-12-06: both OK clicks of a result found on
+        # screen were lost; with no saved point it was taken for an invite.
+        look = self._result_look
+        if look is not None and look[0] not in points \
+                and time.perf_counter() - self._result_look_at < self._RESULT_LOOK_FRESH \
+                and self._looks_like_result(look[0]):
+            return look[0]
         return None
+
+    _RESULT_LOOK_FRESH = 60.0   # s after its click a result's look is looked for where it was clicked
 
     def _own_question_open(self) -> Optional[str]:
         """The kind ("crate", "discard", "place") of the bot's own question
@@ -3722,6 +3974,22 @@ class JigsawBot:
         patch = dialog_watch.read_patch(self._dialog_grab, point)
         if patch is not None:
             self._result_look = (tuple(point), patch, self._text_mask(point))
+            self._result_look_at = time.perf_counter()
+
+    # The windows of a run share the learned OK point, but each finds its
+    # own result button a pixel or two apart: a look saved this close to a
+    # point is that point's look (release tests 2026-12-06: look saved at
+    # (399, 321), the shared point (399, 319), the open result refused).
+    _RESULT_LOOK_NEAR = 6
+
+    def _result_look_near(self, point: Tuple[int, int]):
+        """The saved result look when it was taken at or near ``point``
+        (compared at the look's own point), else None."""
+        look = self._result_look
+        if look is None or abs(look[0][0] - int(point[0])) > self._RESULT_LOOK_NEAR \
+                or abs(look[0][1] - int(point[1])) > self._RESULT_LOOK_NEAR:
+            return None
+        return look
 
     def _result_button_at(self, point: Tuple[int, int]) -> bool:
         """In the result wait: is the result's OK button drawn at ``point``,
@@ -3732,10 +4000,10 @@ class JigsawBot:
         into its result wait a guild invite came, the saved OK point lay
         between its Yes and No, and that click counted a board with no
         reward."""
-        look = self._result_look
-        if self.dry_run or look is None or look[0] != tuple(point):
+        look = self._result_look_near(point)
+        if self.dry_run or look is None:
             return True
-        patch = dialog_watch.read_patch(self._dialog_grab, point)
+        patch = dialog_watch.read_patch(self._dialog_grab, look[0])
         diff = dialog_watch.difference(patch, look[1])
         if diff is not None and diff < dialog_watch.SAME_DIALOG:
             return True
@@ -3754,21 +4022,41 @@ class JigsawBot:
             return True
         if self._own_question_open() is not None:
             return False   # one of the bot's own questions is open there
-        look = self._result_look
-        if look is None or look[0] != tuple(point):
+        look = self._result_look_near(point)
+        if look is None:
             return False
+        point = look[0]
         patch = dialog_watch.read_patch(self._dialog_grab, point)
         diff = dialog_watch.difference(patch, look[1])
-        if diff is None or diff >= dialog_watch.SAME_DIALOG:
+        if diff is None:
             return False
         then, now = look[2], self._text_mask(point)
         if then is None or now is None:
-            return then is None and now is None
-        few_then = np.count_nonzero(then) < self._TEXT_MIN_PIXELS
-        few_now = np.count_nonzero(now) < self._TEXT_MIN_PIXELS
-        if few_then or few_now:
-            return few_then and few_now
-        return self._text_distance(now, then) < self._SAME_TEXT
+            text_same, text_read = then is None and now is None, False
+        else:
+            few_then = np.count_nonzero(then) < self._TEXT_MIN_PIXELS
+            few_now = np.count_nonzero(now) < self._TEXT_MIN_PIXELS
+            if few_then or few_now:
+                text_same, text_read = few_then and few_now, False
+            else:
+                text_same, text_read = self._text_distance(now, then) < self._SAME_TEXT, True
+        if diff < dialog_watch.SAME_DIALOG:
+            same = text_same
+        else:
+            # The button drawn otherwise than before the click (pressed or
+            # lit after a click the game lost: real-client release tests
+            # 2026-12-06, the second OK click was refused here and the open
+            # result led to a pause): still the result when its message
+            # line reads the same. The button may be lit as well, by how much
+            # depends on the client: the cursor stands on it for the re-click
+            # (release tests 2026-12-06: 43 from its look, the second click
+            # refused, a pause). An invite there has its own message line
+            # (text distance 0.9 and more).
+            same = text_read and text_same
+        if not same:
+            diag.log("DECISION", f"not the result dialog at {point}: button {diff:.1f} from its look, "
+                                 f"message {'the same' if text_same else 'different'}", tag=self.diag_tag)
+        return same
 
     def _open_crate_and_confirm(self, crate_point: Tuple[int, int], section: str) -> Optional[Tuple[int, int]]:
         """Open a crate, confirm it, and park the cursor with one foreground lock hold."""
@@ -3819,6 +4107,7 @@ class JigsawBot:
                 return parked   # stopped while waiting: leave the dialog alone
             self._crate_dialog_seen = dialog_up
             self._crate_dialog_as = self._dialog_seen_as if dialog_up else None
+            self._board_candidate = self._read_board_look() if dialog_up else None
             if not dialog_up:
                 # No dialog came — or the confirm area could not be read
                 # (no baseline), so there is no telling: a confirm click

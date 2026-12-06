@@ -116,8 +116,29 @@ class JigsawGame:
                  lose_crate_clicks=0.0, confirm_flicker=0, flicker_period=0.12, stray_color=False,
                  lose_result_clicks=0, dialog_text=False, invites=None, reask=False, grips=None,
                  refuse_places=0, answer_delay=0.0, clears_at_result=False, place_delay=0.0,
-                 stray_discard_on_board=(), hide_on_discard=False, stale_dialog=0.0):
+                 stray_discard_on_board=(), hide_on_discard=False, stale_dialog=0.0, decoy_at_result=None,
+                 scene_change_after=None, scene_change_area=None, pressed_after_lost=False,
+                 hover_lit=0):
         self.left, self.top = left, top
+        # (x, y, seconds): when a board completes, some other panel with a
+        # button shows at (x, y) for that long, from before the result does
+        # (release tests 2026-12-06: the bot clicked such a button, beside
+        # the result dialog, and left the result open)
+        self.decoy_at_result = decoy_at_result
+        # after that many placements the whole world behind the windows
+        # changes for good (the camera turned or zoomed: real-client release
+        # tests 2026-12-06), the area behind Confirm included
+        self.scene_change_after = scene_change_after
+        self.scene_changed = False
+        self.scene_change_area = scene_change_area   # (x, y, w, h): only there (the character), else everywhere
+        # a lost OK click leaves the result's button drawn pressed (lighter)
+        self.pressed_after_lost = pressed_after_lost
+        # the result's OK drawn this much brighter while the cursor is on it
+        # (a real client lights its buttons on hover)
+        self.hover_lit = hover_lit
+        self.result_pressed = False
+        self.decoy_until = 0.0
+        self.decoy_clicks = 0
         self.stray_discard_on_board = set(stray_discard_on_board)
         self.board_clicks = 0              # left clicks on the board with a piece held
         self.hide_on_discard = hide_on_discard
@@ -354,6 +375,10 @@ class JigsawGame:
                 self.dialog_at = time.perf_counter() + self._delay(self.dialog_delay)
             return
 
+        if self.decoy_at_result and button == "left" and time.perf_counter() < self.decoy_until \
+                and self._near(x, y, self.decoy_at_result[:2], 24, 8):
+            self.decoy_clicks += 1
+            return
         if self.reask and self.dialog == "open" and button == "left" \
                 and any(self._near(x, y, p, 20, 17) for p in self.slot_pos.values()):
             self.dialog_at = time.perf_counter() + self._delay(self.dialog_delay)
@@ -367,6 +392,7 @@ class JigsawGame:
             if self.dialog == "result":
                 if self._near(x, y, self.result_button, 28, 8) and self.lost_result_clicks < self.lose_result_clicks:
                     self.lost_result_clicks += 1      # the game did not take this OK click
+                    self.result_pressed = self.pressed_after_lost
                     return
                 if self._near(x, y, self.result_button, 28, 8):
                     self.result_answered_after.append(time.perf_counter() - self.dialog_at)
@@ -528,11 +554,25 @@ class JigsawGame:
             self.special_placed += 1
         self.held = None
         self.placed += 1
+        if self.scene_change_after is not None and not self.scene_changed \
+                and self.placed >= self.scene_change_after:
+            self.scene_changed = True
+            rng = np.random.default_rng(self.placed + 7)
+            gray = cv2.GaussianBlur(rng.integers(60, 200, size=(H, W), dtype=np.uint8), (7, 7), 0)
+            changed = cv2.cvtColor(gray, cv2.COLOR_GRAY2BGR)
+            if self.scene_change_area:
+                x, y, w, h = self.scene_change_area
+                self.background = self.background.copy()
+                self.background[y:y + h, x:x + w] = changed[y:y + h, x:x + w]
+            else:
+                self.background = changed
         if len(self.board) == 24:
             self.completed += 1
             if self.clears_at_result:
                 self.board.clear()
                 self.cell_figure.clear()
+            if self.decoy_at_result:
+                self.decoy_until = time.perf_counter() + self.decoy_at_result[2]
             if self.shows_result:
                 self.dialog = "result"
                 self.dialog_at = time.perf_counter() + self.result_delay
@@ -600,10 +640,17 @@ class JigsawGame:
             self._paste(frame, self.crate_img[section], (INV_ORIGIN[0] + ix, INV_ORIGIN[1] + iy))
         if self.carrying is not None:
             self._paste(frame, self.crate_img[self.carrying[0]], self.cursor)
+        if self.decoy_at_result and time.perf_counter() < self.decoy_until:
+            dx, dy = self.decoy_at_result[:2]
+            cv2.rectangle(frame, (dx - 70, dy - 40), (dx + 70, dy + 18), (70, 70, 70), -1)   # a dialog's board
+            cv2.rectangle(frame, (dx - 24, dy - 8), (dx + 24, dy + 8), (200, 200, 200), -1)
         if self._dialog_up() and self.dialog == "result":
             bx, by = self.result_button
             cv2.rectangle(frame, (bx - 120, by - 50), (bx + 120, by + 22), (70, 70, 70), -1)
-            cv2.rectangle(frame, (bx - 28, by - 8), (bx + 28, by + 8), (self.dialog_shade,) * 3, -1)
+            shade = min(255, self.dialog_shade + 20) if self.result_pressed else self.dialog_shade
+            if self.hover_lit and self._near(self.cursor[0], self.cursor[1], self.result_button, 28, 8):
+                shade = min(255, shade + self.hover_lit)
+            cv2.rectangle(frame, (bx - 28, by - 8), (bx + 28, by + 8), (shade,) * 3, -1)
             if self.dialog_text:
                 self._text(frame, self._TEXTS["result"], by - 40)
         elif self._dialog_up() or (self.stale_kind and time.perf_counter() < self.stale_until):

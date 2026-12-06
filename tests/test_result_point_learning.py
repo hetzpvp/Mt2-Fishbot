@@ -28,7 +28,7 @@ class _Bot:
     def _gray_window(self):
         return None
 
-    def _pick_result_button(self, before, gray, prev):
+    def _pick_result_button(self, before, gray, prev, skip=()):
         return self._picks.pop(0) if self._picks else self._then
 
     def _learn_setting(self, key, value):

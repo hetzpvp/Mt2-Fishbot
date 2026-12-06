@@ -72,6 +72,88 @@ def learned(point: Point, what: str = "dialog", owner=None) -> bool:
     return point is not None and _key(point, what, owner) in _learned
 
 
+def drawn(grab: Grab, point: Point, what: str = "dialog", owner=None,
+          shift_y: int = 12, shift_x: int = 4) -> Optional[bool]:
+    """Is the learned look of ``what`` drawn at ``point``, up to
+    ``shift_y`` px higher or lower and ``shift_x`` px aside (a guild invite
+    is 10 px taller than the jigsaw's questions, its Yes that much lower)?
+    None when the look is not learned or the area cannot be read. Moving or
+    changed scenery behind the point is never a button: real-client release
+    tests 2026-12-06, the character changed pose behind the Confirm point,
+    the patch stayed 40 from its clear look and was taken for a dialog."""
+    if point is None:
+        return None
+    look = _learned.get(_key(point, what, owner))
+    if look is None:
+        return None
+    h, w = look.shape[:2]
+    area = read_patch(grab, point, (w + 2 * shift_x, h + 2 * shift_y))
+    if area is None or area.shape[0] < h or area.shape[1] < w:
+        return None
+    best = None
+    for dy in range(area.shape[0] - h + 1):
+        for dx in range(area.shape[1] - w + 1):
+            d = float(cv2.absdiff(area[dy:dy + h, dx:dx + w], look).mean())
+            best = d if best is None else min(best, d)
+    return best is not None and best < SAME_DIALOG
+
+
+# ------------------------------------------------- the look of a dialog's board
+
+BOARD_BLOCK = 8         # px: the board is judged in blocks of this size
+BOARD_MEAN = 12.0       # gray mean within this of the learned board's
+BOARD_STD = 10.0        # ... texture no rougher than the learned board's plus this
+BOARD_SAT = 8.0         # ... and no more colourful than it plus this
+
+
+def board_stats(patch_bgr: Optional[np.ndarray]) -> Optional[Tuple[float, float, float]]:
+    """(gray mean, gray std, mean colour spread) of a patch of a dialog's
+    board: the game's dialogs share one dark, gray, finely textured board
+    (rig: ~25, ~10, ~4), the world behind them is lighter or coloured
+    (wood, water, the character: 76-104 gray, spread 21-46)."""
+    if patch_bgr is None or patch_bgr.ndim != 3 or patch_bgr.size == 0:
+        return None
+    bgr = patch_bgr[..., :3]
+    gray = cv2.cvtColor(np.ascontiguousarray(bgr), cv2.COLOR_BGR2GRAY).astype(np.float32)
+    spread = bgr.max(axis=2).astype(np.float32) - bgr.min(axis=2)
+    return float(gray.mean()), float(gray.std()), float(spread.mean())
+
+
+def board_like(stats, look) -> bool:
+    """Do the stats of a patch match the learned board ``look``?"""
+    if stats is None or look is None:
+        return False
+    return (abs(stats[0] - look[0]) <= BOARD_MEAN and stats[1] <= look[1] + BOARD_STD
+            and stats[2] <= look[2] + BOARD_SAT)
+
+
+def board_blocks(frame_bgr: Optional[np.ndarray], look) -> Optional[np.ndarray]:
+    """Mask (uint8, frame size) of the blocks that look like the learned
+    dialog board ``look``; None without a look or a frame."""
+    if frame_bgr is None or look is None or frame_bgr.ndim != 3:
+        return None
+    bgr = frame_bgr[..., :3]
+    k = BOARD_BLOCK
+    h, w = bgr.shape[:2]
+    hh, ww = h // k * k, w // k * k
+    if hh == 0 or ww == 0:
+        return None
+    bgr = np.ascontiguousarray(bgr[:hh, :ww])
+    gray = cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY).astype(np.float32)
+    b, g, r = cv2.split(bgr)       # (numpy's max over the channel axis is ~100x slower)
+    spread = cv2.subtract(cv2.max(cv2.max(b, g), r), cv2.min(cv2.min(b, g), r)).astype(np.float32)
+    size = (ww // k, hh // k)
+    # block means by area resize (as the reshape means, ~20x faster)
+    mean = cv2.resize(gray, size, interpolation=cv2.INTER_AREA)
+    sq = cv2.resize(gray * gray, size, interpolation=cv2.INTER_AREA)
+    std = np.sqrt(np.maximum(sq - mean * mean, 0.0))
+    sat = cv2.resize(spread, size, interpolation=cv2.INTER_AREA)
+    ok = (np.abs(mean - look[0]) <= BOARD_MEAN) & (std <= look[1] + BOARD_STD) & (sat <= look[2] + BOARD_SAT)
+    mask = np.zeros((h, w), np.uint8)
+    mask[:hh, :ww] = cv2.resize(ok.astype(np.uint8), (ww, hh), interpolation=cv2.INTER_NEAREST)
+    return mask
+
+
 def forget() -> None:
     """Drops everything learned (after a coordinate change the old look
     belongs to another place)."""
@@ -300,7 +382,8 @@ def still_up(grab: Grab, point: Point, baseline: Optional[np.ndarray], what: str
 
 # --------------------------------------------------------------- finding a dialog
 
-def find_dialogs(before: np.ndarray, now: np.ndarray, prev: Optional[np.ndarray] = None):
+def find_dialogs(before: np.ndarray, now: np.ndarray, prev: Optional[np.ndarray] = None,
+                 board: Optional[np.ndarray] = None):
     """Dialogs that appeared somewhere in the window: [(rect, [button centers])].
 
     ``before``, ``now`` and ``prev`` are grayscale frames of the whole
@@ -315,6 +398,14 @@ def find_dialogs(before: np.ndarray, now: np.ndarray, prev: Optional[np.ndarray]
     changed = cv2.absdiff(now, before) > PANEL_CHANGE
     if prev is not None and prev.shape == now.shape:
         changed &= cv2.absdiff(now, prev) < PANEL_STILL
+    if board is not None and board.shape == now.shape:
+        # Only what looks like a dialog's board (board_blocks): the world
+        # behind changing at the same time (the character, the camera) is
+        # not part of any dialog. Real-client release tests 2026-12-06: the
+        # character changed pose as the board's result came, the result and
+        # the world made one changed area too large to be a dialog, and a
+        # patch of the world was clicked as the OK.
+        changed &= board.astype(bool)
     mask = cv2.morphologyEx(changed.astype(np.uint8), cv2.MORPH_CLOSE, np.ones((9, 9), np.uint8))
     # A dialog is a closed box: what its outline encloses belongs to it, also
     # where its board happens to look like the world behind it.

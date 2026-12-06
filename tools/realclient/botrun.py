@@ -97,6 +97,8 @@ class BotRun:
         cfg.update(POSITIONS_800x600)
         cfg.update(input_backend="xtest", diagnostics_enabled=True, sound_alert_on_finish=False,
                    sound_on_pause=False)
+        if os.environ.get("FISHBOT_REALCLIENT_RECORD"):
+            cfg["diagnostics_record_screens"] = True    # a video of each game window in the diag zip
         cfg.update(overrides or {})
         return cfg
 
