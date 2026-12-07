@@ -191,6 +191,17 @@ def _diag_callback(attr: str, kind: str):
     return property(get, set_)
 
 
+class _LockLent:
+    """What FishingBot._input_lock_released yields: ``others`` is True after
+    the block when another window took the lock meanwhile."""
+    others = False
+
+
+class _DropInterrupted(Exception):
+    """A drop cannot go on after the input lock was lent (paused, stopped,
+    or the window could not be brought back to the front)."""
+
+
 class FishingBot:
     """Main bot that plays the fishing minigame - one instance per game window"""
     STOP_BAIT_DEPLETED = "bait_depleted"
@@ -1749,14 +1760,18 @@ class FishingBot:
         input_lock must be held; it is held again when this returns, also
         after an error, taken back at ``priority``. The focus may have
         moved meanwhile: the window is brought back to the front before the
-        next click or key."""
+        next click or key. Yields an object whose ``others`` tells, after
+        the block, whether another window took the lock meanwhile."""
+        lent = _LockLent()
         input_lock.release()
+        count = input_lock.acquire_count()
         released = time.perf_counter()
         try:
-            yield
+            yield lent
         finally:
             watched = time.perf_counter() - released
             input_lock.acquire(priority)
+            lent.others = input_lock.acquire_count() != count + 1
             if diag.ENABLED:
                 diag.log("LOCK", f"input lock let go for {watched:.2f}s ({why}), back after "
                                  f"{time.perf_counter() - released - watched:.2f}s more", tag=self.diag_tag)
@@ -2794,6 +2809,8 @@ class FishingBot:
                 win_cx = win_left + win_width // 2
                 win_cy = win_top + win_height // 2
 
+                lent_away = []      # the lock was had by another window during the right-click answer
+
                 def right_click_and_check() -> bool:
                     """Right-clicks the item; True when it is still there
                     once the game has answered."""
@@ -2801,7 +2818,19 @@ class FishingBot:
                     self._ui_click(screen_x, screen_y, button='right')
                     # Off the slot, so a tooltip does not hide what is in it
                     self.human.move_to(win_cx, win_cy)
-                    self._wait_slot_answer(before, inv_x, inv_y)
+                    if input_lock.contended() and self.config.get("lend_mouse_in_waits", True):
+                        # Up to 1 s of watching the slot (all of it when the
+                        # fish cannot be opened), nothing on the cursor: the
+                        # other windows get the mouse meanwhile
+                        # (docs/perf-audit-2026-12-07.md)
+                        with self._input_lock_released("drop: the game answers the right-click") as lent:
+                            self._wait_slot_answer(before, inv_x, inv_y)
+                        if lent.others:
+                            lent_away.append(True)
+                            if not (self.running and not self.paused and self._focus(force=True)):
+                                raise _DropInterrupted()
+                    else:
+                        self._wait_slot_answer(before, inv_x, inv_y)
                     return self._is_item_at_position(self.capture_inventory_area(), inv_x, inv_y)
 
                 if action == 'drop':
@@ -2817,6 +2846,8 @@ class FishingBot:
                     # Not a bait fish: the right-click would put it on the rod.
                     try_open = '_living' in filename and not is_bait_fish(filename)
                     still_there = right_click_and_check() if try_open else True
+                    if still_there and lent_away and self._postpone_if_bitten(filename, inv_x, inv_y, action):
+                        return True      # the bite came while the other windows had the mouse
 
                     diag.log("DECISION", f"drop {fish_name}: {'still in slot -> drop sequence' if still_there else 'gone after the right-click (opened instead)'}",
                              tag=self.diag_tag)
@@ -2862,6 +2893,16 @@ class FishingBot:
                                 self._drop_filename = None
                                 self._drop_durations.append(time.perf_counter() - drop_start)
             return True
+        except _DropInterrupted:
+            # Paused, stopped or the window not back in front after the lock
+            # was lent during the right-click answer: nothing was picked up;
+            # like a drop that could not start, the page is handled again later.
+            if self.paused:
+                self._was_paused = True
+            diag.log("DECISION", f"{action} of {fish_name} not continued after the right-click: "
+                                 f"{'paused' if self.paused else 'stopped' if not self.running else 'window not in front'}",
+                     tag=self.diag_tag)
+            return False
         except Exception as e:
             diag.exc(f"handling {fish_name}", tag=self.diag_tag)
             self._log(f"Error handling {fish_name}: {e}")
@@ -5789,6 +5830,12 @@ class FishingBot:
 
     # Scales matched per poll besides the known one (see wait_for_classic_fish).
     _CLASSIC_ROTATING_SCALES = 3
+    # The bite pictures are matched on one poll in this many. They are the
+    # fallback since the bubble shape and appear checks (2.0.6), which still
+    # run on every poll, and they were 83% of a poll's CPU (26 ms of a poll
+    # before the scale is known, 5.6 ms after: docs/perf-audit-2026-12-07.md).
+    # A bite only the pictures see is noticed up to one poll (20 ms) later.
+    _CLASSIC_PICTURE_EVERY = 2
     # Smallest scale the bite bubble picture is matched at (it is cut from
     # an 800x600 client, the smallest window size in use).
     _CLASSIC_BUBBLE_MIN_SCALE = 0.8
@@ -5919,6 +5966,7 @@ class FishingBot:
         perf_counter = time.perf_counter
 
         frame = None
+        picture_polls = 0      # usable polls so far (the pictures run on one in _CLASSIC_PICTURE_EVERY)
         # A bubble that appears, also half hidden behind the name tags (camera
         # far away) or on snow (bite_bubble.AppearWatch); fresh for every cast
         appear_watch = AppearWatch()
@@ -5993,6 +6041,12 @@ class FishingBot:
                                              f"{self.config.get('classic_fishing_delay', 3.0)}s before reeling in",
                                  tag=self.diag_tag)
                         return self._classic_bite_seen(seen_at, start_time, None, 1.0)
+
+                    picture_polls += 1
+                    if (picture_polls - 1) % self._CLASSIC_PICTURE_EVERY:
+                        lp.count("pictures_skipped")
+                        time.sleep(0.02)
+                        continue
 
                     frame_gray = cvtColor(frame, BGR2GRAY)
 

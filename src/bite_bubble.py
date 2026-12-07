@@ -480,19 +480,68 @@ def locate_disc(frame_bgr: np.ndarray, cx: float, cy: float, approx_d: float):
     return int(round(best[1])), int(round(best[2])), best[3]
 
 
+_emote_prepared = (None, None)   # (the refs dict it was made from, {emoticon: [(template, norm)]})
+_MASK_1 = _EMOTE_MASK[..., 0].astype(np.float64)
+_MASK_N = float(_MASK_1.sum())
+
+
+def _prepared_refs(refs):
+    """Each reference made ready for the masked correlation: its pixels
+    inside the disc mask minus their mean (per channel), zero outside, and
+    the sum of their squares. Made once per set of references."""
+    global _emote_prepared
+    if _emote_prepared[0] is not refs:
+        out = {}
+        for n, lst in refs.items():
+            rows = []
+            for ref in lst:
+                mean = (ref * _EMOTE_MASK).sum(axis=(0, 1)) / _MASK_N
+                t = ((ref - mean) * _EMOTE_MASK).astype(np.float32)
+                rows.append((t, float((t.astype(np.float64) ** 2).sum())))
+            out[n] = rows
+        _emote_prepared = (refs, out)
+    return _emote_prepared[1]
+
+
+def _masked_window_variance(r: np.ndarray) -> np.ndarray:
+    """For every placement of the 32x32 mask in ``r`` (the 'valid' result
+    of matchTemplate): the sum over the three channels of
+    sum(m*I^2) - sum(m*I)^2 / sum(m), the window's own term of the masked
+    TM_CCOEFF_NORMED denominator. In float64: it is the same for every
+    reference, so it is worked out once per size, not 50 times."""
+    kh, kw = _MASK_1.shape
+    oh, ow = r.shape[0] - kh + 1, r.shape[1] - kw + 1
+    total = np.zeros((oh, ow), np.float64)
+    for c in range(3):
+        ch = np.ascontiguousarray(r[:, :, c], dtype=np.float64)
+        s1 = cv2.filter2D(ch, cv2.CV_64F, _MASK_1, anchor=(0, 0), borderType=cv2.BORDER_CONSTANT)[:oh, :ow]
+        s2 = cv2.filter2D(ch * ch, cv2.CV_64F, _MASK_1, anchor=(0, 0), borderType=cv2.BORDER_CONSTANT)[:oh, :ow]
+        total += s2 - s1 * s1 / _MASK_N
+    return np.maximum(total, 0.0)
+
+
 def emote_scores(frame_bgr: np.ndarray, x: float, y: float, w: float, h: float) -> Optional[dict]:
     """{emoticon: best match of its references} round the box (x, y, w, h)
     where a bubble was found, or None without references. The box can be
     the whole disc, its visible part (a big heart or the cloud hide the
     ring, a text line covers its lower half) or a little off: the
     references are searched in the box grown by 60 %, with the disc taken
-    0.55-1.2x the box's larger side."""
+    0.55-1.2x the box's larger side.
+
+    The score is OpenCV's TM_CCOEFF_NORMED with the disc mask, worked out
+    from its parts: the window's masked variance is the same for every
+    reference, so it is computed once per size, and each reference needs
+    one unmasked correlation with its prepared copy. ~4x faster than 50
+    masked matchTemplate calls per size (~400 ms a bubble); the scores
+    agree with them to ~1e-5 (tests/test_perf_2026_12.py). A flat window
+    (no variance) scores 0, as OpenCV's NaN did after nan_to_num."""
     refs = _load_emote_refs()
     if not refs:
         return None
     side = float(max(w, h))
     if side < 8:
         return None
+    prepared = _prepared_refs(refs)
     fh, fw = frame_bgr.shape[:2]
     m = 0.6 * side
     x0, y0 = max(0, int(x - m)), max(0, int(y - m))
@@ -506,9 +555,15 @@ def emote_scores(frame_bgr: np.ndarray, x: float, y: float, w: float, h: float) 
             continue
         r = cv2.resize(region, (rw, rh), interpolation=cv2.INTER_AREA if k < 1 else cv2.INTER_LINEAR)
         r = r.astype(np.float32)
-        for n, lst in refs.items():
-            best = max(float(np.nan_to_num(cv2.matchTemplate(r, ref, cv2.TM_CCOEFF_NORMED, mask=_EMOTE_MASK)).max())
-                       for ref in lst)
+        var = _masked_window_variance(r)
+        flat = var <= 1e-6
+        for n, lst in prepared.items():
+            best = -1.0
+            for t, norm in lst:
+                num = cv2.matchTemplate(r, t, cv2.TM_CCORR).astype(np.float64)
+                den = np.sqrt(var * norm)
+                score = np.divide(num, den, out=np.zeros_like(num), where=~flat & (den > 0))
+                best = max(best, float(score.max()))
             if best > out.get(n, -1.0):
                 out[n] = best
     return out or None

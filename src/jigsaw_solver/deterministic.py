@@ -49,7 +49,13 @@ for r in range(1, TOTAL_FIGURES + 1):
         _SUBSETS_ARR.append(row)
 _SUBSETS_NP = np.array(_SUBSETS_ARR, dtype=np.int32)
 
-CACHE_SCHEMA_VERSION = 2
+CACHE_SCHEMA_VERSION = 3
+# Schema 2 kept the whole distance table (dsts, 2^24 boards x 6 figures,
+# 805 MB in float64). Play reads only two numbers per board from it, the
+# mean over the six figures (avg_distance) and the best skip (skip_distance):
+# schema 3 keeps just those (2 x 134 MB). A schema 2 file is converted on
+# its first load (see Deterministic._convert_schema2).
+_CHUNK_BOARDS = 1 << 20     # boards per step when the per-board values are worked out
 _PRECISION = os.environ.get("JIGSAW_SOLVER_PRECISION", "64").strip()
 if _PRECISION not in {"32", "64"}:
     print(f"Unknown JIGSAW_SOLVER_PRECISION={_PRECISION!r}; using float64.")
@@ -92,6 +98,25 @@ def _default_cache_path(create: bool = False) -> str:
     """See cache_location.py: next to the program, or a per-user folder
     when that cannot be written to."""
     return _cache_location.cache_path(create)
+
+
+def _board_values(d2: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
+    """(avg, skip) for each row of ``d2`` (boards x TOTAL_FIGURES distances):
+    exactly the values avg_distance and skip_distance work out from the
+    table. avg: numpy's mean over the row, in the table's own dtype. skip:
+    for each acceptance subset (TOTAL_FIGURES + the sum of its distances,
+    added in the same order as skip_distance in float64) / its size, the
+    smallest. The terminal board's skip (0) is set by the caller."""
+    avg = d2.mean(axis=1)
+    best = np.full(d2.shape[0], float(INF), dtype=np.float64)
+    cols = [np.asarray(d2[:, i], dtype=np.float64) for i in range(TOTAL_FIGURES)]
+    for row in _SUBSETS_NP:
+        length = int(row[0])
+        total = np.zeros(d2.shape[0], dtype=np.float64)
+        for i in range(length):
+            total = total + cols[int(row[1 + i])]
+        np.minimum(best, (TOTAL_FIGURES + total) / length, out=best)
+    return avg, best
 
 
 def _cache_metadata() -> dict:
@@ -290,6 +315,24 @@ class Deterministic(Solver):
         self.dsts: Optional[np.ndarray] = None
         self.actions: Optional[np.ndarray] = None
         self.in_stack: Optional[np.ndarray] = None
+        # What play reads (see CACHE_SCHEMA_VERSION): per board, the mean
+        # distance over the six figures and the best skip. With them the
+        # whole table (dsts) is not kept after it was computed or loaded.
+        self.avg: Optional[np.ndarray] = None
+        self.skip: Optional[np.ndarray] = None
+
+    def _derive_board_values(self) -> None:
+        """avg and skip of every board from the whole table (dsts)."""
+        boards = self.dsts.shape[0] // TOTAL_FIGURES
+        d2 = self.dsts.reshape(boards, TOTAL_FIGURES)
+        avg = np.empty(boards, dtype=self.dsts.dtype)
+        skip = np.empty(boards, dtype=np.float64)
+        for start in range(0, boards, _CHUNK_BOARDS):
+            end = min(boards, start + _CHUNK_BOARDS)
+            avg[start:end], skip[start:end] = _board_values(d2[start:end])
+        if TERMINAL_STATE < boards:
+            skip[TERMINAL_STATE] = 0.0
+        self.avg, self.skip = avg, skip
 
     def _allocate(self) -> None:
         """Empty tables for a computation from scratch."""
@@ -307,11 +350,14 @@ class Deterministic(Solver):
             filepath = _default_cache_path(create=True)
         tmp = f"{filepath}.{os.getpid()}.part"
         try:
+            if self.avg is None or self.skip is None:
+                self._derive_board_values()
             os.makedirs(os.path.dirname(filepath), exist_ok=True)
             with open(tmp, "wb") as f:
                 np.savez_compressed(
                     f,
-                    dsts=self.dsts,
+                    avg=self.avg,
+                    skip=self.skip,
                     actions=self.actions,
                     **_cache_metadata(),
                 )
@@ -339,12 +385,18 @@ class Deterministic(Solver):
             data = None
             try:
                 data = np.load(filepath)
-                dsts = data['dsts']
-                actions = data['actions']
-                self._validate_cache(data, dsts, actions)
-                self.dsts = np.ascontiguousarray(dsts, dtype=_DST_DTYPE)
-                self.actions = np.ascontiguousarray(actions, dtype=np.uint8)
-                data.close()
+                if "avg" in data.files:
+                    avg, skip, actions = data['avg'], data['skip'], data['actions']
+                    self._validate_cache(data, avg, actions, skip)
+                    self.avg = np.ascontiguousarray(avg, dtype=_DST_DTYPE)
+                    self.skip = np.ascontiguousarray(skip, dtype=np.float64)
+                    self.actions = np.ascontiguousarray(actions, dtype=np.uint8)
+                    data.close()
+                else:
+                    self._convert_schema2(filepath, data)
+                    data.close()
+                    data = None
+                    self.save_cache(filepath)
                 print(f"Loaded cache from {filepath}")
                 if _diag is not None:
                     _diag.log("ANALYSIS", f"jigsaw solver cache loaded from {filepath} "
@@ -370,10 +422,54 @@ class Deterministic(Solver):
                     pass
         return False
 
-    def _validate_cache(self, data, dsts: np.ndarray, actions: np.ndarray) -> None:
-        """Reject stale/incompatible policy caches before they affect decisions."""
+    def _convert_schema2(self, filepath: str, data) -> None:
+        """A schema 2 cache (the whole table, dsts): its per-board values are
+        worked out from the table read in pieces straight from the file, so
+        the 805 MB table is never in memory at once."""
+        import types
+        import zipfile
+        if "dsts" not in data.files:
+            raise ValueError("cache holds neither avg nor dsts")
+        actions = data['actions']
+        boards = 1 << TOTAL_CELLS
+        with zipfile.ZipFile(filepath) as zf, zf.open("dsts.npy") as fh:
+            version = np.lib.format.read_magic(fh)
+            read_header = (np.lib.format.read_array_header_1_0 if version == (1, 0)
+                           else np.lib.format.read_array_header_2_0)
+            shape, fortran, dtype = read_header(fh)
+            self._validate_cache(data, types.SimpleNamespace(shape=shape, dtype=dtype), actions)
+            if fortran:
+                raise ValueError("dsts stored in Fortran order")
+            avg = np.empty(boards, dtype=_DST_DTYPE)
+            skip = np.empty(boards, dtype=np.float64)
+            for start in range(0, boards, _CHUNK_BOARDS):
+                end = min(boards, start + _CHUNK_BOARDS)
+                want = (end - start) * TOTAL_FIGURES * dtype.itemsize
+                buf = fh.read(want)
+                if len(buf) != want:
+                    raise ValueError("dsts shorter than its header says")
+                d2 = np.frombuffer(buf, dtype=dtype).reshape(end - start, TOTAL_FIGURES)
+                avg[start:end], skip[start:end] = _board_values(d2)
+        skip[TERMINAL_STATE] = 0.0
+        self.avg, self.skip = avg, skip
+        self.actions = np.ascontiguousarray(actions, dtype=np.uint8)
+        if _diag is not None:
+            _diag.log("ANALYSIS", f"jigsaw solver cache {filepath}: schema 2 converted to the per-board values")
+
+    def _validate_cache(self, data, dsts, actions: np.ndarray, skip: Optional[np.ndarray] = None) -> None:
+        """Reject stale/incompatible policy caches before they affect decisions.
+        ``dsts``: the whole table (schema 2), or the per-board mean (schema 3,
+        with ``skip``)."""
         expected_shape = ((1 << TOTAL_CELLS) * TOTAL_FIGURES,)
-        if dsts.shape != expected_shape:
+        board_shape = ((1 << TOTAL_CELLS),)
+        if skip is not None:
+            if tuple(dsts.shape) != board_shape:
+                raise ValueError(f"avg shape {dsts.shape} != {board_shape}")
+            if tuple(skip.shape) != board_shape:
+                raise ValueError(f"skip shape {skip.shape} != {board_shape}")
+            if skip.dtype != np.dtype(np.float64):
+                raise ValueError(f"skip dtype {skip.dtype} != float64")
+        elif tuple(dsts.shape) != expected_shape:
             raise ValueError(f"dsts shape {dsts.shape} != {expected_shape}")
         if actions.shape != expected_shape:
             raise ValueError(f"actions shape {actions.shape} != {expected_shape}")
@@ -387,8 +483,10 @@ class Deterministic(Solver):
         # Legacy caches did not carry metadata. Shape and dtype validation keeps
         # them usable, while newly written caches are fully self-describing.
         if "schema_version" not in data.files:
+            if skip is not None:
+                raise ValueError("per-board cache without metadata")
             return
-        if int(data["schema_version"][0]) != CACHE_SCHEMA_VERSION:
+        if int(data["schema_version"][0]) != (CACHE_SCHEMA_VERSION if skip is not None else 2):
             raise ValueError("cache schema version mismatch")
         if int(data["total_cells"][0]) != TOTAL_CELLS:
             raise ValueError("cache board size mismatch")
@@ -414,6 +512,11 @@ class Deterministic(Solver):
             self._run_numba()
         else:
             self._run_pure_python()
+        # The work arrays of the computation are gone by now: the per-board
+        # values are worked out, saved, and the whole table let go.
+        self._derive_board_values()
+        self.save_cache()
+        self.dsts = None
 
     def _run_numba(self):
         """Numba-accelerated 3-phase pipeline (race-free, parallel)."""
@@ -480,8 +583,7 @@ class Deterministic(Solver):
 
         print(f"Strategy computation complete in {time.perf_counter()-t_total:.2f}s")
         _report_progress(0.96, "Saving the move table")
-        self.save_cache()
-        self.in_stack = None   # only needed while computing
+        self.in_stack = None   # only needed while computing (saved by run())
 
     def _run_pure_python(self):
         """Pure Python fallback (slower)."""
@@ -546,7 +648,6 @@ class Deterministic(Solver):
                             stacks[height + fs].append(nb)
 
         print("Done!")
-        self.save_cache()
 
     def solve(self, game: Jigsaw) -> int:
         """Get the optimal action for the current game state."""
@@ -567,6 +668,8 @@ class Deterministic(Solver):
 
     def avg_distance(self, board: int) -> float:
         """Average expected distance over all 6 possible figures from a board."""
+        if self.avg is not None:
+            return float(self.avg[board])
         base = board * TOTAL_FIGURES
         return float(self.dsts[base:base + TOTAL_FIGURES].mean())
 
@@ -577,6 +680,8 @@ class Deterministic(Solver):
         """
         if board == TERMINAL_STATE:
             return 0.0
+        if self.skip is not None:
+            return float(self.skip[board])
         base = board * TOTAL_FIGURES
         best = float(INF)
         for row in _SUBSETS_NP:

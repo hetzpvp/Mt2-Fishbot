@@ -342,12 +342,12 @@ class JigsawBot:
         self._suspect_board = 0         # the board read when they became suspect
         # Servers differ in how the click becomes a placement (see
         # _note_landing_shift and _bbox_refusal). Both are learned from what
-        # the game does, per window and per run, and change nothing on a
-        # server that places pieces where they are aimed.
+        # the game does and change nothing on a server that places pieces
+        # where they are aimed. The aim corrections (_landing_correction) are
+        # shared by the windows and saved in the settings; the shifts seen
+        # on the way there are counted per window.
         self._landing_shift_seen: Dict[Tuple[int, int], List[Tuple[int, int]]] = {}
-        self._landing_correction: Dict[Tuple[int, int], Tuple[int, int]] = {}
-        # Sizes whose grip (_grip_retry) a landing away from the edges proved.
-        self._grip_proven: set = set()
+        self._place_action: Optional[Tuple[PieceSpec, int]] = None   # spec + action of the placement being checked
         self._bbox_fit = False          # this client wants a piece's whole bounding box free
         self._bbox_disproven = False    # a piece was accepted with a filled cell in its bounding box
         self._last_click_sent = False   # the last _click_window_point really clicked
@@ -582,6 +582,36 @@ class JigsawBot:
             self._round_held = False
             # A round holds the mouse ~1 s by design; only an unusual one is logged.
             input_lock.release(long_hold=float(self.config.get("jigsaw_round_hold_log", 3.0)))
+
+    def _lend_round_hold(self, why: str) -> Optional[int]:
+        """Before a wait that sends nothing and needs nothing at the cursor
+        (the board showing a placed piece, a late piece): lets the windows
+        waiting for the mouse have it meanwhile. With the lock 99% busy from
+        two windows on, such waits otherwise held every other window up
+        (docs/perf-audit-2026-12-07.md). Nothing changes when no other window
+        waits (one window). Returns a token for _take_back_round_hold, or
+        None when the hold was kept."""
+        if not self._round_held or self.dry_run or not input_lock.contended() \
+                or not self.config.get("jigsaw_lend_mouse_in_waits", True):
+            return None
+        self._end_round_hold()
+        if diag.ENABLED:
+            diag.log("LOCK", f"mouse lent to the other windows ({why})", tag=self.diag_tag)
+        return input_lock.acquire_count()
+
+    def _take_back_round_hold(self, lent: Optional[int], cursor_rel: Optional[Tuple[int, int]]) -> bool:
+        """Takes the round's hold back after _lend_round_hold (``lent`` its
+        token; None: it was kept, nothing to do). When another window had the
+        mouse meanwhile, the cursor (and a piece held on it) is brought back to
+        ``cursor_rel`` before anything else looks or clicks. True when another
+        window had it."""
+        if lent is None:
+            return False
+        self._begin_round_hold()
+        others = input_lock.acquire_count() != lent + 1
+        if others and cursor_rel is not None and self.running and not self.paused:
+            self._restore_cursor(cursor_rel)
+        return others
 
     def _run_loop(self) -> None:
         """Plays rounds until stopped. A pause or stop in the middle of a
@@ -837,6 +867,9 @@ class JigsawBot:
                 self._full_board_tried = True
                 diag.log("DECISION", "board reads full at the start of a round: handling it as completed",
                          tag=self.diag_tag)
+                # Waiting for its result (up to 13 s) needs no mouse; its OK
+                # click takes it (like the result after the last placement)
+                self._end_round_hold()
                 seen = self._handle_completed_board()
                 if not self.running:
                     return
@@ -946,7 +979,7 @@ class JigsawBot:
                     diag.log("DECISION", f"no known piece at the cursor after the crate (colored "
                                          f"{piece.colored_pixels}): looking for up to {late_wait:.1f} s more",
                              tag=self.diag_tag)
-                    piece = self._look_for_piece(cursor_rel, 2, late_wait)
+                    piece = self._look_for_late_piece(cursor_rel, late_wait)
                 if piece.piece_id is not None and self._crate_yes_at is not None:
                     self._piece_arrivals.append(time.perf_counter() - self._crate_yes_at)
                 self._crate_yes_at = None
@@ -1073,6 +1106,7 @@ class JigsawBot:
             placed_ok = False
             if decision.action == "place" and decision.target is not None and not self.dry_run:
                 expected = grid.board_mask | (spec.mask >> explanation["chosen_action"])
+                self._place_action = (spec, explanation["chosen_action"])
                 placed_ok = self._confirm_placement(grid.board_mask, expected, decision, cursor_rel)
                 self._placement_seen = placed_ok
                 if placed_ok:
@@ -1349,6 +1383,35 @@ class JigsawBot:
         if self._piece_arrivals:
             wait = max(wait, min(8.0, 2.0 * max(self._piece_arrivals)))
         return wait
+
+    _LATE_LOOK_GAP = 0.25   # s between looks for a late piece while the other windows have the mouse
+
+    def _look_for_late_piece(self, cursor_rel: Optional[Tuple[int, int]], wait: float):
+        """Looks for a piece that has not shown after the crate's Yes, for up
+        to ``wait`` s (3-8 s: a slow client or lag). Like _look_for_piece
+        (a look every _PIECE_POLL) while no other window waits for the mouse;
+        when one does, it has the mouse between looks _LATE_LOOK_GAP apart
+        (each look brings the cursor, and the piece with it, back first), so
+        one laggy client no longer stops every window."""
+        deadline = time.perf_counter() + max(0.0, wait)
+        looks = lent_s = 0
+        with diag.loop("look for late piece", tag=self.diag_tag, columns=("look", "piece", "lent"),
+                       cursor=cursor_rel, wait=round(wait, 2)) as lp:
+            piece = self._detect_cursor_piece(cursor_rel)
+            while piece.piece_id is None and self.running and time.perf_counter() < deadline:
+                lent = self._lend_round_hold("waiting for a late piece")
+                if lent is None:
+                    time.sleep(min(self._PIECE_POLL, max(0.0, deadline - time.perf_counter())))
+                else:
+                    t = time.perf_counter()
+                    time.sleep(min(self._LATE_LOOK_GAP, max(0.0, deadline - t)))
+                    self._take_back_round_hold(lent, None)      # the look restores the cursor itself
+                    lent_s += time.perf_counter() - t
+                looks += 1
+                piece = self._detect_cursor_piece(cursor_rel)
+                lp.frame(look=looks, piece=piece.piece_id, lent=lent is not None)
+            lp.set("result", f"{piece.piece_id} after {looks} looks, mouse lent {lent_s:.2f}s")
+        return piece
 
     def _look_for_piece(self, cursor_rel: Optional[Tuple[int, int]], attempts: int, delay: float):
         """Looks for the piece on the cursor until it shows: it appears a
@@ -3118,6 +3181,10 @@ class JigsawBot:
         self._board_after_place = None
         first_sent = self._last_click_sent   # the placement click of _perform_decision
         first_yes = self._last_place_confirmed   # and its dialog's Yes (a retry resets the flag)
+        # Reading the board needs neither the mouse nor the focus: the other
+        # windows have it until this placement needs input again (a retry or
+        # a discard), which is rare; when it landed, the round has no input left.
+        lent = self._lend_round_hold("the board shows the placed piece")
         grid, matched = self._await_board(expected, timeout)
         self._board_after_place = grid.board_mask if grid is not None and grid.grid_found else None
         if not matched and diag.ENABLED:
@@ -3150,6 +3217,8 @@ class JigsawBot:
             self._unverified_streak = 0
             return True
 
+        # The board did not change: what follows looks at the piece and clicks
+        self._take_back_round_hold(lent, cursor_rel)
         if self._place_dialog is False:
             # Saved as "no placement dialog", but the piece did not land: the
             # server may ask now. The retry watches for the dialog again.
@@ -3207,6 +3276,9 @@ class JigsawBot:
             regripped = self._grip_retry(grid, before, expected, decision, cursor_rel)
             if regripped is not None:
                 return regripped
+            replaced = self._uncorrected_retry(grid, before, expected, decision, cursor_rel)
+            if replaced is not None:
+                return replaced
         if piece.piece_id is not None and self._bbox_refusal(before, expected, cursor_rel):
             return False
         if piece.piece_id is not None:
@@ -3301,18 +3373,24 @@ class JigsawBot:
         # server that grips by the left one, and the reverse once corrected)
         # is corrected at once: waiting for a second one cost a whole board
         # on a top-left-grip rig client (run 20261204_161959).
-        other_grip = (1 if self._landing_correction.get(size, (0, 0))[0] == 0 else -1, 0)
-        at_once = size[0] == 3 and shift == other_grip and size not in self._grip_proven
-        if not at_once and (len(seen) < self._SHIFT_CONFIRMATIONS or len(set(seen)) != 1):
-            return
         old = self._landing_correction.get(size, (0, 0))
+        other_grip = (1 if old[0] == 0 else -1, 0)
+        at_once = size[0] == 3 and shift == other_grip and size not in self._grip_proven
+        # Landed just where the plain aim puts it: the correction (saved by
+        # an earlier run, maybe on another server) is wrong here. Dropped at
+        # once, not after a second spoiled landing.
+        undone = old != (0, 0) and shift == (-old[0], -old[1])
+        if not (at_once or undone) and (len(seen) < self._SHIFT_CONFIRMATIONS or len(set(seen)) != 1):
+            return
         new = (max(-self._SHIFT_MAX, min(self._SHIFT_MAX, old[0] + shift[0])),
                max(-self._SHIFT_MAX, min(self._SHIFT_MAX, old[1] + shift[1])))
-        if new == (0, 0):
-            self._landing_correction.pop(size, None)
-        else:
-            self._landing_correction[size] = new
+        self._set_landing_correction(size, new)
         self._landing_shift_seen.pop(size, None)
+        if new == (0, 0):
+            diag.log("DECISION", f"aim correction {old} for {size[0]}x{size[1]} pieces dropped: they land where "
+                                 f"aimed on this server", tag=self.diag_tag)
+            self._status(f"Pieces of size {size[0]}x{size[1]} land where aimed on this server; aim correction dropped")
+            return
         diag.log("DECISION", f"aim for {size[0]}x{size[1]} pieces corrected by {new} cells: this client "
                              f"places them shifted", tag=self.diag_tag)
         self._status(f"Pieces of size {size[0]}x{size[1]} land shifted on this client; correcting the aim")
@@ -3362,13 +3440,54 @@ class JigsawBot:
         if matched:
             old = self._landing_correction.get(size, (0, 0))
             new = (old[0] + dc, old[1])
-            if new == (0, 0):
-                self._landing_correction.pop(size, None)
-            else:
-                self._landing_correction[size] = new
+            self._set_landing_correction(size, new)
             diag.log("DECISION", f"{size[0]}x{size[1]} piece landed with the other grip: aim corrected by "
                                  f"{new} cells from now on", tag=self.diag_tag)
             self._status(f"Pieces of size {size[0]}x{size[1]} are held differently on this client; aim corrected")
+            self._note_exact_landing(before, expected)
+            self._unverified_streak = 0
+            self._refused_streak = 0
+            self._last_placement_matched = True
+            return True
+        if now is not None and now.grid_found and now.board_mask != before:
+            self._note_landing_shift(before, expected, now.board_mask)
+            self._unverified_streak = 0
+            return True
+        return None
+
+    def _uncorrected_retry(self, grid: Optional[JigsawGridResult], before: int, expected: int,
+                           decision: JigsawActionResult, cursor_rel: Optional[Tuple[int, int]]) -> Optional[bool]:
+        """A placement aimed with an aim correction was refused and the
+        piece is still held. The correction may have been saved on another
+        server (players move between servers): the piece is placed again
+        with the plain aim, and when it lands as aimed there, the correction
+        is dropped for every window and in the settings. Returns None when
+        not tried or nothing changed, else what _confirm_placement returns."""
+        cells = self._mask_cells(expected & ~before)
+        if not cells or grid is None or not grid.grid_found or self._place_action is None:
+            return None
+        size = self._size_of(cells)
+        old = self._landing_correction.get(size)
+        if old is None:
+            return None
+        spec, action = self._place_action
+        point = self._target_for_action(grid, action, spec, corrected=False)
+        if point is None or point == decision.target:
+            return None
+        diag.log("DECISION", f"{size[0]}x{size[1]} piece refused with the aim corrected by {old}: placing it "
+                             f"again with the plain aim at {point}", tag=self.diag_tag)
+        self._status("The piece did not fit; trying the plain aim (the saved one may be from another server)")
+        if not self._place_click(point, "Place jigsaw piece (plain aim)", cursor_rel):
+            return None
+        timeout = float(self.config.get("jigsaw_place_verify_timeout", 1.0))
+        now, matched = self._await_board(expected, timeout)
+        if now is not None and now.grid_found:
+            self._board_after_place = now.board_mask
+        if matched:
+            self._set_landing_correction(size, None)
+            diag.log("DECISION", f"{size[0]}x{size[1]} piece landed with the plain aim: correction {old} "
+                                 f"dropped", tag=self.diag_tag)
+            self._status(f"Pieces of size {size[0]}x{size[1]} land where aimed on this server; aim correction dropped")
             self._note_exact_landing(before, expected)
             self._unverified_streak = 0
             self._refused_streak = 0
@@ -3448,10 +3567,12 @@ class JigsawBot:
             hy = size[1] - 0.5
         return hx, hy
 
-    def _target_for_action(self, grid: JigsawGridResult, action: int, spec: Optional[PieceSpec] = None) -> Optional[Tuple[int, int]]:
+    def _target_for_action(self, grid: JigsawGridResult, action: int, spec: Optional[PieceSpec] = None,
+                           corrected: bool = True) -> Optional[Tuple[int, int]]:
         """Window point to click for a placement: where the cursor holds the
         piece (_HOTSPOTS) with the piece's top-left corner on the top-left
-        target cell."""
+        target cell, moved by the learned aim correction unless not
+        ``corrected``."""
         if spec is None:
             x, y = Jigsaw.action_to_offsets(action)
             idx = y * 6 + x
@@ -3470,7 +3591,7 @@ class JigsawBot:
             gx, gy, gw, gh = grid.grid_bounds
             size = (max_col - min_col + 1, max_row - min_row + 1)
             hx, hy = self._piece_hotspot(spec, *size)
-            shift = self._landing_correction.get(size)
+            shift = self._landing_correction.get(size) if corrected else None
             if shift:
                 # This client lands pieces of this size shifted: aim that
                 # much the other way, at the middle of a cell (a client that
@@ -3722,11 +3843,61 @@ class JigsawBot:
             except Exception:
                 diag.exc("saving a learned setting", tag=self.diag_tag)
 
+    # Aim correction per piece size, in cells (cols, rows): where this
+    # server puts a piece compared to where it is aimed (_note_landing_shift,
+    # _grip_retry). Saved as {"3x2": [1, 0]}: a player who moves to another
+    # server keeps a correction that may be wrong there; the first placement
+    # it spoils corrects it again (_grip_retry, _uncorrected_retry,
+    # _note_landing_shift).
+    _CORRECTION_KEY = "jigsaw_landing_correction"
+    _correction_lock = threading.Lock()
+    # Sizes whose aim (_grip_retry) a landing away from the edges proved in
+    # this run: shared by the windows (one server), never saved (the next
+    # run may be on another server).
+    _grip_proven_run: set = set()
+
+    @property
+    def _grip_proven(self) -> set:
+        return JigsawBot._grip_proven_run
+
+    @property
+    def _landing_correction(self) -> Dict[Tuple[int, int], Tuple[int, int]]:
+        """The aim corrections in force (a copy): learned this run by any
+        window, else saved by an earlier run. Broken entries are left out."""
+        raw = self._setting(self._CORRECTION_KEY)
+        table: Dict[Tuple[int, int], Tuple[int, int]] = {}
+        if not isinstance(raw, dict):
+            return table
+        for key, value in raw.items():
+            try:
+                w, h = (int(part) for part in str(key).split("x"))
+                dc, dr = int(value[0]), int(value[1])
+            except (TypeError, ValueError, IndexError):
+                continue
+            if 1 <= w <= 3 and 1 <= h <= 3 and (dc, dr) != (0, 0) \
+                    and max(abs(dc), abs(dr)) <= self._SHIFT_MAX:
+                table[(w, h)] = (dc, dr)
+        return table
+
+    def _set_landing_correction(self, size: Tuple[int, int], value: Optional[Tuple[int, int]]) -> None:
+        """Sets (None or (0, 0): drops) the aim correction of a piece size
+        for every window, and has the GUI save it."""
+        with JigsawBot._correction_lock:
+            table = self._landing_correction
+            if value is None or tuple(value) == (0, 0):
+                table.pop(size, None)
+            else:
+                table[size] = (int(value[0]), int(value[1]))
+            JigsawBot._grip_proven_run.discard(size)    # proven for the old aim, not this one
+            self._learn_setting(self._CORRECTION_KEY,
+                                {f"{w}x{h}": [dc, dr] for (w, h), (dc, dr) in sorted(table.items())})
+
     @classmethod
     def reset_learned_settings(cls) -> None:
         """A new run starts from the saved settings (the GUI passes them)."""
         with cls._learned_lock:
             cls._learned_settings.clear()
+        cls._grip_proven_run = set()
         with JigsawBot._pace_lock:
             JigsawBot._careful_left = 0    # each run starts with the quick clicks
             JigsawBot._quick_since_loss = None

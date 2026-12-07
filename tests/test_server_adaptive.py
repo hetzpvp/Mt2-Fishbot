@@ -99,6 +99,8 @@ def cells_mask(cells):
 
 class JigsawAdaptiveTests(unittest.TestCase):
     def setUp(self):
+        JigsawBot.reset_learned_settings()     # aim corrections are shared by the bots of a run
+        self.addCleanup(JigsawBot.reset_learned_settings)
         self.bot = JigsawBot(window_manager=None, config={"jigsaw_dry_run": True})
         self.bot._status = lambda *a, **k: None
         centers = [(16 + 32 * c, 16 + 32 * r) for r in range(4) for c in range(6)]
@@ -162,10 +164,56 @@ class JigsawAdaptiveTests(unittest.TestCase):
         self.assertEqual(self.bot._landing_correction, {})
 
     def test_corrected_aim_stays_on_the_board(self):
-        self.bot._landing_correction[(1, 3)] = (1, 0)
+        self.bot._set_landing_correction((1, 3), (1, 0))
         action = Jigsaw.offset_to_action((0, 0))
         x, _ = self.bot._target_for_action(self.grid, action, self.bot.pieces["figure_1"])
         self.assertEqual(x, 16)
+
+    def _bot(self, **config):
+        bot = JigsawBot(window_manager=None, config=dict({"jigsaw_dry_run": True}, **config))
+        bot._status = lambda *a, **k: None
+        return bot
+
+    def test_a_learned_correction_is_shared_and_saved(self):
+        saved = []
+        self.bot.on_setting_learned = lambda key, value: saved.append((key, value))
+        other = self._bot()                         # another window of the same run
+        action = Jigsaw.offset_to_action((1, 0))
+        before = other._target_for_action(self.grid, action, self.z)
+        self.bot._note_landing_shift(0, cells_mask([1, 2, 8, 9]), cells_mask([2, 3, 9, 10]))
+        self.assertEqual(saved, [("jigsaw_landing_correction", {"3x2": [1, 0]})])
+        self.assertNotEqual(other._target_for_action(self.grid, action, self.z), before)
+        self.assertEqual(other._target_for_action(self.grid, action, self.z), (round((1 + 0.5) * 32), 16))
+
+    def test_a_saved_correction_is_used_by_the_next_run(self):
+        bot = self._bot(jigsaw_landing_correction={"3x2": [1, 0]})
+        action = Jigsaw.offset_to_action((1, 0))
+        self.assertEqual(bot._target_for_action(self.grid, action, self.z), (round((1 + 0.5) * 32), 16))
+        self.assertEqual(bot._target_for_action(self.grid, action, self.z, corrected=False),
+                         (round((1 + 1.25) * 32), 16))
+
+    def test_broken_saved_corrections_are_ignored(self):
+        bot = self._bot(jigsaw_landing_correction={"3x2": "x", "9x9": [1, 0], "2x2": [5, 0], "bad": [1, 0],
+                                                   "1x3": [0, 0], "2x3": [1, 0]})
+        self.assertEqual(bot._landing_correction, {(2, 3): (1, 0)})
+        self.assertEqual(self._bot(jigsaw_landing_correction=[1, 0])._landing_correction, {})
+
+    def test_a_saved_correction_wrong_on_this_server_is_dropped_at_once(self):
+        # Saved on another server: here the 2x2 lands where the plain aim
+        # puts it, i.e. moved back by the correction. One such landing is
+        # enough (a correction never seen needs two).
+        saved = []
+        bot = self._bot(jigsaw_landing_correction={"2x2": [1, 0]})
+        bot.on_setting_learned = lambda key, value: saved.append((key, value))
+        bot._note_landing_shift(0, cells_mask([8, 9, 14, 15]), cells_mask([7, 8, 13, 14]))
+        self.assertEqual(bot._landing_correction, {})
+        self.assertEqual(saved, [("jigsaw_landing_correction", {})])
+
+    def test_a_new_run_forgets_the_proven_grips(self):
+        self.bot._grip_proven.add((3, 2))
+        self.assertIn((3, 2), self._bot()._grip_proven)       # shared by the windows
+        JigsawBot.reset_learned_settings()
+        self.assertNotIn((3, 2), self._bot()._grip_proven)
 
     def _l_at_col0(self):
         return cells_mask(self.bot._cells_for_action(Jigsaw.offset_to_action((0, 0)), self.l))

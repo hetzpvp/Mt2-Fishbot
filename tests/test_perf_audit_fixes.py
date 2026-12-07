@@ -3,6 +3,7 @@
 before, only with less work. Stub/fixture only: nothing here touches the desktop."""
 
 import math
+import sys
 import os
 import unittest
 from unittest import mock
@@ -67,9 +68,16 @@ class ClassicScaleRotationTests(unittest.TestCase):
         calls = []
         real = cv2.matchTemplate
 
-        def counting(img, templ, method):
-            calls.append((self.polls, templ.shape))
-            return real(img, templ, method)
+        def counting(img, templ, method, *args, **kwargs):
+            # Only the bot's own picture matches: cv2 is one module, so the
+            # emoticon check in bite_bubble calls this too (before 2026-12-07
+            # its mask= argument made this stub raise, which disabled it).
+            caller = sys._getframe(1)
+            while caller is not None and caller.f_globals.get("__name__", "").startswith("unittest.mock"):
+                caller = caller.f_back
+            if caller is not None and caller.f_globals.get("__name__") == "fishing_bot":
+                calls.append((self.polls, templ.shape))
+            return real(img, templ, method, *args, **kwargs)
         with mock.patch("fishing_bot.cv2.matchTemplate", side_effect=counting):
             found = bot.wait_for_classic_fish(timeout=timeout)
         per_poll = [sum(1 for p, _ in calls if p == n) for n in range(1, self.polls + 1)]
@@ -94,7 +102,9 @@ class ClassicScaleRotationTests(unittest.TestCase):
         found, per_poll = self._wait(self._bot(1.4))
         self.assertTrue(found)
         others = len(FishingBot._classic_fish_scaled_cache) - 1
-        self.assertLessEqual(self.polls, math.ceil(others / FishingBot._CLASSIC_ROTATING_SCALES))
+        # the pictures run on one poll in _CLASSIC_PICTURE_EVERY (perf audit 2026-12-07)
+        self.assertLessEqual(self.polls, FishingBot._CLASSIC_PICTURE_EVERY
+                             * math.ceil(others / FishingBot._CLASSIC_ROTATING_SCALES))
         self.assertTrue(all(n <= self._per_scale() + FishingBot._CLASSIC_ROTATING_SCALES for n in per_poll),
                         per_poll)
         self.assertEqual(FishingBot._classic_fish_last_scale, 1.4)
@@ -133,7 +143,11 @@ class ClassicScaleRotationTests(unittest.TestCase):
     def test_without_a_known_scale_every_poll_tries_them_all(self):
         found, per_poll = self._wait(self._bot(None), timeout=0.3)
         self.assertFalse(found)
-        self.assertEqual(set(per_poll), {len(FishingBot._classic_fish_scaled_cache)})
+        # every poll that matches the pictures tries them all; they are
+        # matched on one poll in _CLASSIC_PICTURE_EVERY (perf audit 2026-12-07)
+        every = FishingBot._CLASSIC_PICTURE_EVERY
+        self.assertEqual(set(per_poll[::every]), {len(FishingBot._classic_fish_scaled_cache)})
+        self.assertEqual(set(n for i, n in enumerate(per_poll) if i % every), {0})
 
 
 # ---------------------------------------------------------------- 4.2 jigsaw grabs

@@ -165,6 +165,8 @@ def default_config(version: str = "", accent: str = "") -> dict:
         "timing_drop_dialog_timeout": 1.0,
         "timing_minigame_timeout_cap": 60.0,   # longest bite wait after misses
         "jigsaw_result_button_pos": None,      # None = lower middle of the window
+        # learned aim correction per piece size {"3x2": [cols, rows]}; relearned on another server
+        "jigsaw_landing_correction": {},
         "jigsaw_piece_detection_threshold": 0.60,
         "jigsaw_inventory_crate_threshold": 0.72,
         "bait_quantity": 200,

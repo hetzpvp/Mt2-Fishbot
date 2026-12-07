@@ -7,6 +7,7 @@ lives in those shared modules.
 """
 
 import ctypes
+import threading
 import sys
 from ctypes import wintypes
 from typing import List, Optional, Tuple
@@ -90,6 +91,15 @@ if _user32 is not None:
         wintypes.HDC, wintypes.HBITMAP, wintypes.UINT, wintypes.UINT,
         ctypes.c_void_p, ctypes.POINTER(_BITMAPINFO), wintypes.UINT,
     ]
+    _gdi32.CreateDIBSection.restype = wintypes.HBITMAP
+    _gdi32.CreateDIBSection.argtypes = [
+        wintypes.HDC, ctypes.POINTER(_BITMAPINFO), wintypes.UINT,
+        ctypes.POINTER(ctypes.c_void_p), wintypes.HANDLE, wintypes.DWORD,
+    ]
+    _gdi32.BitBlt.restype = wintypes.BOOL
+    _gdi32.BitBlt.argtypes = [wintypes.HDC, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+                              wintypes.HDC, ctypes.c_int, ctypes.c_int, wintypes.DWORD]
+    _gdi32.GdiFlush.restype = wintypes.BOOL
 
 
 # ------------------------------------------------------------------ windows
@@ -405,6 +415,130 @@ def render_window(hwnd, width: int, height: int) -> Optional[np.ndarray]:
         if hdc_mem:
             _gdi32.DeleteDC(hdc_mem)
         _user32.ReleaseDC(None, hdc_screen)
+
+
+_SRCCOPY = 0x00CC0020
+_area_tls = threading.local()
+
+
+class _AreaRenderer:
+    """GDI objects one thread keeps for render_window_area: a memory DC with
+    a bitmap of the window's size that PrintWindow draws into, and a small
+    DIB section per crop size the asked rectangle is copied to. Made once
+    instead of per frame (a DC, a window-sized bitmap and a window-sized
+    numpy array per crop, ~125 times a second per bot in the minigame)."""
+
+    def __init__(self):
+        self.size = None           # (w, h) of the window bitmap
+        self.hdc_screen = None
+        self.hdc_mem = None
+        self.hbmp = None
+        self.old = None
+        self.crops = {}            # (w, h) -> (hdc, hbitmap, old, bits pointer)
+
+    def window_dc(self, width: int, height: int):
+        if self.size == (width, height) and self.hdc_mem:
+            return self.hdc_mem
+        self.close()
+        self.hdc_screen = _user32.GetDC(None)
+        if not self.hdc_screen:
+            return None
+        self.hdc_mem = _gdi32.CreateCompatibleDC(self.hdc_screen)
+        self.hbmp = _gdi32.CreateCompatibleBitmap(self.hdc_screen, width, height)
+        if not self.hdc_mem or not self.hbmp:
+            self.close()
+            return None
+        self.old = _gdi32.SelectObject(self.hdc_mem, self.hbmp)
+        self.size = (width, height)
+        return self.hdc_mem
+
+    def crop(self, width: int, height: int):
+        got = self.crops.get((width, height))
+        if got is not None:
+            return got
+        if len(self.crops) >= 8:          # the bots ask for a handful of sizes
+            self._close_crops()
+        bmi = _BITMAPINFO()
+        bmi.bmiHeader.biSize = ctypes.sizeof(_BITMAPINFOHEADER)
+        bmi.bmiHeader.biWidth = width
+        bmi.bmiHeader.biHeight = -height  # top-down rows
+        bmi.bmiHeader.biPlanes = 1
+        bmi.bmiHeader.biBitCount = 32
+        bmi.bmiHeader.biCompression = _BI_RGB
+        bits = ctypes.c_void_p()
+        hdc = _gdi32.CreateCompatibleDC(self.hdc_screen)
+        hsec = _gdi32.CreateDIBSection(self.hdc_screen, ctypes.byref(bmi), _DIB_RGB_COLORS,
+                                       ctypes.byref(bits), None, 0) if hdc else None
+        if not hdc or not hsec or not bits.value:
+            if hsec:
+                _gdi32.DeleteObject(hsec)
+            if hdc:
+                _gdi32.DeleteDC(hdc)
+            return None
+        old = _gdi32.SelectObject(hdc, hsec)
+        got = self.crops[(width, height)] = (hdc, hsec, old, bits.value)
+        return got
+
+    def _close_crops(self):
+        for hdc, hsec, old, _ in self.crops.values():
+            _gdi32.SelectObject(hdc, old)
+            _gdi32.DeleteObject(hsec)
+            _gdi32.DeleteDC(hdc)
+        self.crops = {}
+
+    def close(self):
+        self._close_crops()
+        if self.hdc_mem:
+            if self.old:
+                _gdi32.SelectObject(self.hdc_mem, self.old)
+            _gdi32.DeleteDC(self.hdc_mem)
+        if self.hbmp:
+            _gdi32.DeleteObject(self.hbmp)
+        if self.hdc_screen:
+            _user32.ReleaseDC(None, self.hdc_screen)
+        self.size = self.hdc_screen = self.hdc_mem = self.hbmp = self.old = None
+
+
+def render_window_area(hwnd, x: int, y: int, width: int, height: int) -> Optional[np.ndarray]:
+    """Optional platform function (screen_capture.py): only the rectangle
+    (x, y, width, height) of the window's own render, as a (height, width,
+    4) BGRA array; the part outside the window is black. None when none of
+    it lies inside the window, or on failure.
+
+    PrintWindow still renders the whole window (a D3D game has nothing
+    smaller to give), but into GDI objects kept per thread, and only the
+    rectangle asked for is copied out: render_window made a DC, a bitmap and
+    a numpy array of the whole window for every crop."""
+    if _user32 is None or not hwnd or width <= 0 or height <= 0:
+        return None
+    rect = get_window_rect(hwnd)
+    if rect is None:
+        return None
+    win_w, win_h = rect[2], rect[3]
+    x1, y1 = max(0, int(x)), max(0, int(y))
+    x2, y2 = min(win_w, int(x) + width), min(win_h, int(y) + height)
+    if x2 <= x1 or y2 <= y1:
+        return None
+    r = getattr(_area_tls, "renderer", None)
+    if r is None:
+        r = _area_tls.renderer = _AreaRenderer()
+    hdc_mem = r.window_dc(win_w, win_h)
+    if hdc_mem is None or not _user32.PrintWindow(hwnd, hdc_mem, _PW_RENDERFULLCONTENT):
+        return None
+    cw, ch = x2 - x1, y2 - y1
+    crop = r.crop(cw, ch)
+    if crop is None:
+        return None
+    hdc, _, _, bits = crop
+    if not _gdi32.BitBlt(hdc, 0, 0, cw, ch, hdc_mem, x1, y1, _SRCCOPY):
+        return None
+    _gdi32.GdiFlush()
+    part = np.ctypeslib.as_array((ctypes.c_uint8 * (cw * ch * 4)).from_address(bits)).reshape(ch, cw, 4)
+    if (cw, ch) == (width, height):
+        return part.copy()
+    out = np.zeros((height, width, 4), dtype=np.uint8)
+    out[y1 - int(y):y2 - int(y), x1 - int(x):x2 - int(x)] = part
+    return out
 
 
 # Diagnostic log: the requests that change the desktop are traced

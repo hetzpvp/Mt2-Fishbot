@@ -48,11 +48,42 @@ class PriorityInputLock:
         self._since = 0.0           # perf_counter() when it was taken
         self._seq = 0
         self._waiters = []  # sorted list of (priority, seq)
+        self.reset_stats()
 
-    def _take(self) -> None:
+    def reset_stats(self) -> None:
+        """Clears the wait/hold counters read by ``stats()``."""
+        self._stat_t0 = time.perf_counter()
+        self._stat_acquires = 0
+        self._stat_wait = 0.0       # seconds spent waiting, all threads
+        self._stat_hold = 0.0       # seconds the lock was held
+        self._stat_waits = []       # per contended acquire (s), last 4096
+        self._stat_holds = []       # per hold (s), last 4096
+
+    def stats(self) -> dict:
+        """Wait and hold times since the last ``reset_stats()``: how much the
+        shared mouse/keyboard limits several windows. Cheap counters, always on."""
+        with self._cond:
+            span = max(1e-9, time.perf_counter() - self._stat_t0)
+            hold = self._stat_hold + (time.perf_counter() - self._since if self._held else 0.0)
+            return {"span_s": span, "acquires": self._stat_acquires, "wait_s": self._stat_wait,
+                    "hold_s": hold, "busy": hold / span,
+                    "waits": list(self._stat_waits), "holds": list(self._stat_holds)}
+
+    @staticmethod
+    def _keep(samples: list, value: float) -> None:
+        samples.append(value)
+        if len(samples) > 4096:
+            del samples[:1024]
+
+    def _take(self, asked: Optional[float] = None) -> None:
         self._held = True
         self._owner = threading.get_ident()
         self._since = time.perf_counter()
+        self._stat_acquires += 1
+        if asked is not None:
+            waited = self._since - asked
+            self._stat_wait += waited
+            self._keep(self._stat_waits, waited)
 
     def acquire(self, priority: int = NORMAL) -> bool:
         with self._cond:
@@ -61,6 +92,7 @@ class PriorityInputLock:
             if not self._held and not self._waiters:
                 self._take()
                 return True
+            asked = time.perf_counter()
             self._seq += 1
             ticket = (priority, self._seq)
             self._waiters.append(ticket)
@@ -73,7 +105,7 @@ class PriorityInputLock:
                 self._cond.notify_all()
                 raise
             self._waiters.pop(0)
-            self._take()
+            self._take(asked)
             return True
 
     def release(self, long_hold: Optional[float] = None) -> None:
@@ -81,6 +113,8 @@ class PriorityInputLock:
         LONG_HOLD), for a holder that keeps the lock this long on purpose."""
         with self._cond:
             held_for = time.perf_counter() - self._since
+            self._stat_hold += held_for
+            self._keep(self._stat_holds, held_for)
             self._held = False
             self._owner = None
             self._cond.notify_all()
@@ -92,6 +126,11 @@ class PriorityInputLock:
                                      f"windows waited that long", depth=1)
             except Exception:
                 pass
+
+    def acquire_count(self) -> int:
+        """Times the lock was taken since the last ``reset_stats()``: a holder
+        that let it go can tell whether another thread had it meanwhile."""
+        return self._stat_acquires
 
     def held_by_me(self) -> bool:
         """True when the calling thread holds the lock."""

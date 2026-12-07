@@ -25,11 +25,13 @@ window id on Linux):
     restore(handle) -> None
     get_window_rect(handle) -> (left, top, width, height) or None
     render_window(handle, width, height) -> (h, w, 4) BGRA array or None
-    render_window_area(handle, x, y, w, h)  OPTIONAL (x11 only): just that
-                                            rectangle, outside part black;
-                                            None when it misses the window.
-                                            Win32 has none: PrintWindow can
-                                            only render the whole window
+    render_window_area(handle, x, y, w, h)  OPTIONAL: just that rectangle,
+                                            outside part black; None when it
+                                            misses the window. X11 sends only
+                                            the rectangle; Win32's PrintWindow
+                                            renders the whole window into GDI
+                                            objects kept per thread and copies
+                                            the rectangle out
     display_color(handle) -> dict or None   OPTIONAL (win32 only): Windows HDR
                                             on the window's monitor and its SDR
                                             white level (screen_capture.py

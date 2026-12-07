@@ -28,6 +28,7 @@ goes at once and the black bars slide away in about 0.4 s.
 from dataclasses import dataclass
 from typing import Optional, Tuple
 
+import cv2
 import numpy as np
 
 Rect = Tuple[int, int, int, int]   # x1, y1, x2, y2, inclusive
@@ -211,16 +212,46 @@ def find(frame: Optional[np.ndarray]) -> Optional[QuestDialog]:
     if found is not None or frame is None or frame.ndim != 3:
         return found
     black = black_level(frame)
-    pix = frame[:, :, :3].astype(np.float32)
-    white = float(np.percentile(pix, 99.97))    # the bright text: a few hundred pixels
+    pix = frame[:, :, :3]
+    white = float(_percentile_u8(pix, 99.97))   # the bright text: a few hundred pixels
     if white - black < 60:
         return None
     if black <= _BLACK and white >= 250:
         # black and white where the game has them: over-exposed mid-tones,
         # the board's gray line drawn lighter
         return _find(frame, line_max=_LINE_MAX_BRIGHT)
-    stretched = np.clip((pix - black) * (255.0 / (white - black)), 0, 255).astype(np.uint8)
+    if pix.dtype != np.uint8:
+        stretched = np.clip((pix.astype(np.float32) - black) * (255.0 / (white - black)), 0, 255).astype(np.uint8)
+    else:
+        # the same float32 sum per level, looked up (a whole-frame float copy took ~15 ms at 1080p)
+        levels = np.arange(256, dtype=np.float32)
+        lut = np.clip((levels - black) * (255.0 / (white - black)), 0, 255).astype(np.uint8)
+        stretched = lut[pix]
     return _find(stretched, line_max=_LINE_MAX_BRIGHT)
+
+
+def _percentile_u8(pix: np.ndarray, q: float) -> float:
+    """``np.percentile(pix.astype(np.float32), q)``, the same value, for a
+    uint8 frame from its 256-level histogram: runs on every frame without a
+    dialog (twice a cast), where the float copy and the partition of every
+    pixel took ~25 ms at 1080p."""
+    if pix.dtype != np.uint8 or pix.size == 0:
+        return float(np.percentile(pix.astype(np.float32), q))
+    if pix.size < (1 << 24):
+        # calcHist counts in float32: exact below 2**24 pixels (5x faster than bincount)
+        flat = np.ascontiguousarray(pix).reshape(pix.shape[0], -1)
+        counts = cv2.calcHist([flat], [0], None, [256], [0, 256]).ravel().astype(np.int64)
+    else:
+        counts = np.bincount(pix.reshape(-1), minlength=256)
+    n = int(counts.sum())
+    index = (n - 1) * (q / 100.0)               # numpy's "linear" method
+    lo = int(np.floor(index))
+    hi = min(lo + 1, n - 1)
+    cum = np.cumsum(counts)
+    v_lo = np.float32(np.searchsorted(cum, lo, side="right"))
+    v_hi = np.float32(np.searchsorted(cum, hi, side="right"))
+    # numpy interpolates the two order statistics itself (same rounding)
+    return float(np.percentile(np.array([v_lo, v_hi], np.float32), (index - lo) * 100.0))
 
 
 _LINE_MAX_BRIGHT = 160          # the gray line under over-exposure (85 x 1.6 = 136)

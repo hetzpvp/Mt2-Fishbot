@@ -1743,6 +1743,78 @@ class ServerGripTests(unittest.TestCase):
         self.assertIn((3, 2), rig.bots[0]._grip_proven)
 
 
+class SavedAimCorrectionTests(unittest.TestCase):
+    """Aim corrections saved in the settings, then played on a server that
+    grips pieces as saved, or the other way (a player who moved servers)."""
+
+    FULL = ServerGripTests.FULL
+
+    def _run(self, game, saved):
+        game.cell_figure = {cell: 0 for cell in game.board}
+        rig = Rig([game], config={"jigsaw_landing_correction": saved})
+        learned = []
+        rig.bots[0].on_setting_learned = lambda key, value: (
+            learned.append((key, value)) if key == "jigsaw_landing_correction" else None)
+        self.assertTrue(rig.run(lambda: game.completed >= 1 and game.dialog is None, timeout=60),
+                        rig.logs[-15:])
+        return rig, learned
+
+    def test_a_saved_z_correction_needs_no_second_try(self):
+        from minigame_sim.jigsaw_game import TOP_LEFT_GRIPS
+        game = JigsawGame(pieces=[5] + [0] * 10, grips=TOP_LEFT_GRIPS)
+        game.board = self.FULL - {(1, 0), (2, 0), (2, 1), (3, 1), (5, 3)}
+        rig, learned = self._run(game, {"3x2": [1, 0]})
+        self.assertEqual(game.refused, [])
+        self.assertEqual(game.discarded, 0)
+        self.assertEqual(learned, [])
+
+    def test_a_z_correction_saved_on_another_server_is_dropped(self):
+        game = JigsawGame(pieces=[5] + [0] * 10)          # this server grips the Z by its middle
+        game.board = self.FULL - {(1, 0), (2, 0), (2, 1), (3, 1), (5, 3)}
+        rig, learned = self._run(game, {"3x2": [1, 0]})
+        self.assertEqual(game.discarded, 0)
+        self.assertEqual(rig.bots[0]._landing_correction, {})
+        self.assertEqual(learned, [("jigsaw_landing_correction", {})])
+
+    def test_a_square_correction_saved_on_another_server_is_dropped(self):
+        # Not a 3-wide piece: no grip retry; the plain aim is tried instead
+        # of discarding the piece and marking empty cells as filled.
+        game = JigsawGame(pieces=[4] + [0] * 10)
+        game.board = self.FULL - {(2, 1), (3, 1), (2, 2), (3, 2), (5, 3)}
+        rig, learned = self._run(game, {"2x2": [1, 0]})
+        self.assertGreaterEqual(len(game.refused), 1)
+        self.assertEqual(game.discarded, 0)
+        self.assertEqual(rig.bots[0]._landing_correction, {})
+        self.assertEqual(learned, [("jigsaw_landing_correction", {})])
+
+    def test_a_correction_learned_in_a_window_is_used_by_the_others(self):
+        from minigame_sim.jigsaw_game import TOP_LEFT_GRIPS
+        games = [JigsawGame(left=i * W, pieces=[5] + [0] * 10, grips=TOP_LEFT_GRIPS) for i in range(2)]
+        for game in games:
+            game.board = self.FULL - {(1, 0), (2, 0), (2, 1), (3, 1), (5, 3)}
+            game.cell_figure = {cell: 0 for cell in game.board}
+        rig = Rig(games)
+        first = threading.Thread(target=rig.bots[0].start, daemon=True)
+        rig.threads = [first]
+        first.start()
+        deadline = time.time() + 30
+        while time.time() < deadline and not rig.bots[0]._landing_correction:
+            time.sleep(0.02)
+        self.assertEqual(rig.bots[0]._landing_correction, {(3, 2): (1, 0)}, rig.logs[-15:])
+        second = threading.Thread(target=rig.bots[1].start, daemon=True)   # started once the first learned
+        rig.threads.append(second)
+        second.start()
+        deadline = time.time() + 60
+        while time.time() < deadline and not all(g.completed >= 1 and g.dialog is None for g in games):
+            time.sleep(0.02)
+        done = all(g.completed >= 1 for g in games)
+        rig.stop()
+        self.assertTrue(done, rig.logs[-15:])
+        self.assertEqual(len(games[0].refused), 2)
+        self.assertEqual(games[1].refused, [])            # aimed right the first time
+        self.assertEqual(sum(g.discarded for g in games), 0)
+
+
 class CrateSlotLayoutTests(unittest.TestCase):
     """The crate slots of a real puzzle window, where the bot clicks them."""
 
