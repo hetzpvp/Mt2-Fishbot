@@ -199,7 +199,10 @@ This fills the templates in `tools/announce/` (`discord.md`,
 `elitepvpers.txt`, BBCode) and writes `dist/release-X.Y.Z/announce-discord.md`
 and `announce-elitepvpers.txt`. The "What's new" bullets come from the release
 notes, the downloads point at the GitHub release assets, and the VirusTotal
-link is the exe's file report. Add `--mediafire URL` if the user has one, and
+link is the exe's file report. Discord takes 2000 characters per message:
+`announce` warns when the post is longer. Then write shorter bullets to the
+scratchpad as `discord-notes-X.Y.Z.md` (same `## What's new` form) and run it
+again with `--discord-notes-file` too. Add `--mediafire URL` if the user has one, and
 run it again when they add it later. Nothing gets posted: show both texts to the
 user in the report so they can copy them. If the user sends a newer post as
 the template, update the file in `tools/announce/` (keep the `{{...}}`

@@ -47,15 +47,17 @@ Release helper for MT2 Fishing Bot. The full flow is in CLAUDE.md
         VT_API_KEY variable or ~/.config/mt2-fishbot/vt_api_key (never in the
         repo, never printed).
 
-    python tools/release.py announce --notes-file FILE [--mediafire URL]
-            [--virustotal URL] [--date DD/MM/YYYY]
+    python tools/release.py announce --notes-file FILE [--discord-notes-file FILE]
+            [--mediafire URL] [--virustotal URL] [--date DD/MM/YYYY]
         Writes the Discord and elitepvpers posts for the current version to
         dist/release-X.Y.Z/announce-discord.md and announce-elitepvpers.txt,
         from the templates in tools/announce/. The "What's new" bullets come
         from the release notes file. Downloads point at the GitHub release
         assets (plus MediaFire if given). The VirusTotal link defaults to the
         file report of the smoke-tested exe. Run it again after adding a
-        MediaFire link. Nothing is posted anywhere.
+        MediaFire link. Nothing is posted anywhere. Discord takes 2000
+        characters per message: over that it warns; shorter bullets for the
+        Discord post go in --discord-notes-file (same '## What's new' form).
 """
 
 import argparse
@@ -754,6 +756,7 @@ def cmd_screenshots(args):
 
 ANNOUNCE_DIR = os.path.join(ROOT, "tools", "announce")
 ANNOUNCE_TEMPLATES = {"discord": "discord.md", "elitepvpers": "elitepvpers.txt"}
+DISCORD_LIMIT = 2000   # characters in one Discord message (without Nitro)
 
 
 def notes_highlights(notes):
@@ -815,7 +818,8 @@ def cmd_announce(args):
         sys.exit(f"notes file not found: {args.notes_file}")
     try:
         highlights = notes_highlights(read(args.notes_file))
-    except ValueError as e:
+        short = args.discord_notes_file and notes_highlights(read(args.discord_notes_file))
+    except (ValueError, OSError) as e:
         sys.exit(str(e))
     date = args.date or time.strftime("%d/%m/%Y")
     rd = release_dir(v)
@@ -823,9 +827,15 @@ def cmd_announce(args):
     for kind, tpl in ANNOUNCE_TEMPLATES.items():
         ext = os.path.splitext(tpl)[1]
         path = os.path.join(rd, f"announce-{kind}{ext}")
-        write(path, render_announcement(kind, v, highlights, date, args.mediafire,
-                                        args.virustotal or vt_link(rd, v)))
+        text = render_announcement(kind, v, (short or highlights) if kind == "discord" else highlights,
+                                   date, args.mediafire,
+                                   args.virustotal or vt_link(rd, v))
+        write(path, text)
         print(f"wrote {os.path.relpath(path, ROOT)}")
+        if kind == "discord" and len(text) > DISCORD_LIMIT:
+            print(f"warning: the Discord post is {len(text)} characters, over Discord's "
+                  f"{DISCORD_LIMIT}: write shorter bullets in a notes file of their own "
+                  f"('## What's new') and pass it to --discord-notes-file")
 
 
 # ---------------------------------------------------------------- VirusTotal
@@ -1031,6 +1041,8 @@ def main():
     pb.set_defaults(fn=cmd_publish)
     an = sub.add_parser("announce")
     an.add_argument("--notes-file", required=True, help="release notes; its '## What's new' bullets are used")
+    an.add_argument("--discord-notes-file", help="shorter '## What's new' bullets for the Discord post "
+                                                 "(Discord takes 2000 characters per message)")
     an.add_argument("--mediafire", help="MediaFire mirror URL of the Windows exe")
     an.add_argument("--virustotal", help="VirusTotal URL (default: the file report of the smoke-tested exe)")
     an.add_argument("--date", help="release date, DD/MM/YYYY (default: today)")
