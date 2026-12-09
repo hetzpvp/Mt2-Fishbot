@@ -125,6 +125,7 @@ def default_config(version: str = "", accent: str = "") -> dict:
         "classic_fishing_delay": 3.0,
         "ui_mode": MODE_FISHING,
         "ui_scale": "auto",
+        "language": "auto",       # i18n code, or "auto" (the system's); applies at the next start
         disguise.CONFIG_KEY: False,
         "jigsaw_solver_enabled": False,
         "jigsaw_crate_priority": "normal_first",

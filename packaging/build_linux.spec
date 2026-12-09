@@ -16,7 +16,8 @@ a = Analysis(
     [os.path.join(PROJECT_ROOT, 'src', 'fishing_bot.py')],
     pathex=[os.path.join(PROJECT_ROOT, 'src'), PROJECT_ROOT],
     binaries=[],
-    datas=[(os.path.join(PROJECT_ROOT, 'assets'), 'assets')],
+    datas=[(os.path.join(PROJECT_ROOT, 'assets'), 'assets'),
+           (os.path.join(PROJECT_ROOT, 'src', 'locales'), 'locales')],   # translations (src/i18n.py)
     hiddenimports=[
         'version', 'PIL.Image', 'PIL.GifImagePlugin', 'PIL.PngImagePlugin',
         'PySide6.QtCore', 'PySide6.QtGui', 'PySide6.QtSvg', 'PySide6.QtWidgets',
@@ -40,7 +41,7 @@ pyz = PYZ(a.pure, a.zipped_data)
 
 exe = EXE(
     pyz, a.scripts, a.binaries, a.zipfiles, a.datas, [],
-    name='Fishing Puzzle Player v2.0.8 (linux)',
+    name='Fishing Puzzle Player v2.1.0 (linux)',
     debug=False, bootloader_ignore_signals=False,
     strip=False, upx=False, upx_exclude=[],
     runtime_tmpdir=None, console=False,

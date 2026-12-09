@@ -346,3 +346,19 @@ def evdev_code_for_char(ch: str) -> Optional[int]:
 import diag  # noqa: E402
 
 diag.trace_module(sys.modules[__name__], ("list_windows", "force_foreground", "restore", "desktop_size"))
+
+
+def modifiers_held() -> Optional[set]:
+    """OPTIONAL (see platforms/__init__.py): modifier keys held on the
+    keyboard that the bot never presses itself, {'shift', 'alt'}. Under
+    XWayland only current while the pointer is over an X11 window."""
+    try:
+        mask = int(_root().query_pointer().mask)
+    except Exception:
+        return None
+    held = set()
+    if mask & 0x1:      # ShiftMask
+        held.add("shift")
+    if mask & 0x8:      # Mod1Mask: Alt
+        held.add("alt")
+    return held

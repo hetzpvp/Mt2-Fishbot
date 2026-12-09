@@ -129,6 +129,43 @@ class WindowManager:
     def _hwnd(self):
         return platforms.window_handle(self.selected_window)
 
+    def input_blocked(self) -> Optional[bool]:
+        """True when Windows drops our keys and clicks to this window (it
+        runs as administrator and the bot does not). None: unknown, or not
+        Windows."""
+        fn = getattr(platforms.native, "input_blocked", None)
+        hwnd = self._hwnd()
+        if fn is None or not hwnd:
+            return None
+        try:
+            return fn(hwnd)
+        except Exception:
+            diag.exc("input_blocked", tag=self.diag_tag)
+            return None
+
+    def covering_window(self, x: int, y: int) -> Optional[str]:
+        """The title of another top-level window a click at screen point
+        (x, y) would reach instead of this one (a notification or overlay
+        over the game), or None: the click reaches this window, or it cannot
+        be told on this platform."""
+        fn = getattr(platforms.native, "window_at", None)
+        hwnd = self._hwnd()
+        if fn is None or not hwnd:
+            return None
+        try:
+            at = fn(x, y)
+        except Exception:
+            diag.exc("window_at", tag=self.diag_tag)
+            return None
+        if not at or at == hwnd:
+            return None
+        title_fn = getattr(platforms.native, "window_title", None)
+        try:
+            title = title_fn(at) if title_fn else ""
+        except Exception:
+            title = ""
+        return title or f"window {at!r}"
+
     def is_foreground(self) -> bool:
         hwnd = self._hwnd()
         if not hwnd or platforms.native is None:
@@ -288,12 +325,13 @@ def window_size_mismatch(sizes: List[Tuple[str, Tuple[int, int]]]) -> Optional[s
     if len(distinct) <= 1:
         return None
     lines = [f"  {label}: {size[0]} x {size[1]}" for label, size in sizes]
-    return ("The selected game windows do not all have the same size:\n\n"
+    from i18n import tr
+    return (tr("The selected game windows do not all have the same size:") + "\n\n"
             + "\n".join(lines)
-            + "\n\nAll positions (inventory tabs, confirm button, jigsaw grid) are "
-              "measured from one window and used for every window, so every client "
-              "must run at the same resolution and window size. Set them all to the "
-              "same resolution (and restore any minimized window), then start again.")
+            + "\n\n" + tr("All positions (inventory tabs, confirm button, jigsaw grid) are "
+                           "measured from one window and used for every window, so every client "
+                           "must run at the same resolution and window size. Set them all to the "
+                           "same resolution (and restore any minimized window), then start again."))
 
 
 @dataclass

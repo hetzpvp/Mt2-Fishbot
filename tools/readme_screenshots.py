@@ -35,9 +35,14 @@ sys.path.insert(0, os.path.join(ROOT, "src"))
 
 from PySide6.QtWidgets import QApplication, QMessageBox  # noqa: E402
 
+import i18n  # noqa: E402
 import qt_gui  # noqa: E402
 from version import VERSION  # noqa: E402
 from window_manager import WindowManager  # noqa: E402
+
+# README pictures are English; FISHBOT_LANGUAGE=de (etc.) renders another
+# language to check that its texts fit.
+i18n.set_language("en")
 
 qt_gui.pyn_keyboard = None          # no global F5 hook
 qt_gui.pyn_mouse = None

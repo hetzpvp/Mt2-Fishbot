@@ -42,6 +42,7 @@ except Exception:  # not installed on Linux, where it is not used
     pyautogui = None
 
 import diag
+from i18n import T, prefixed
 import platforms
 
 from interception_wrapper import (
@@ -271,7 +272,7 @@ def _create_linux_mouse(requested: str, status_callback, bot_id: int):
             diag.exc("uinput mouse unavailable, using XTest", tag=f"W{bot_id + 1}")
             if status_callback:
                 try:
-                    status_callback(f"[W{bot_id+1}] uinput unavailable ({e}); using XTest")
+                    status_callback(prefixed(f"[W{bot_id+1}] ", T("uinput unavailable ({error}); using XTest", error=e)))
                 except Exception:
                     pass
     return PynputMouseBackend()
@@ -291,7 +292,7 @@ def create_keyboard_controller(config: Optional[dict] = None, status_callback=No
             diag.exc("uinput keyboard unavailable, using XTest", tag=f"W{bot_id + 1}")
             if status_callback:
                 try:
-                    status_callback(f"[W{bot_id+1}] uinput keyboard unavailable ({e}); using XTest")
+                    status_callback(prefixed(f"[W{bot_id+1}] ", T("uinput keyboard unavailable ({error}); using XTest", error=e)))
                 except Exception:
                     pass
     try:
@@ -420,7 +421,7 @@ def create_mouse_backend(config: Optional[dict] = None, status_callback=None,
     if requested == "interception" and status_callback:
         try:
             err = last_load_error() or "interception unavailable"
-            status_callback(f"[W{bot_id+1}] Interception unavailable ({err}); using PyAutoGUI")
+            status_callback(prefixed(f"[W{bot_id+1}] ", T("Interception unavailable ({error}); using PyAutoGUI", error=err)))
         except Exception:
             pass
     return PyAutoGuiMouseBackend()

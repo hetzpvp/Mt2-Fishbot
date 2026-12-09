@@ -420,6 +420,9 @@ _RICKROLL_MELODY = [
 # Pause: falling two-note chime. Resume: rising. Short and unlike the alert.
 _PAUSE_MELODY = [(880, 90), (587, 160)]
 _RESUME_MELODY = [(587, 90), (880, 160)]
+# A window stopped or paused itself on a problem: three falling pairs, loud
+# enough to be heard from another room, unlike the short pause chime
+_PROBLEM_MELODY = [(988, 140), (740, 220), (0, 120)] * 3
 
 
 def _melody_wav(melody, volume: float) -> bytes:
@@ -487,13 +490,22 @@ def _play_melody(melody, volume: float) -> None:
             return
         import time
         for frequency, duration in melody:
-            winsound.Beep(frequency, duration)
+            if frequency:
+                winsound.Beep(frequency, duration)
+            else:
+                time.sleep(duration / 1000)     # a rest
             time.sleep(0.01)  # Small gap between notes
 
 
 def play_rickroll_beep():
     """Plays a Rick Roll-themed beep sequence (the no-bait alert)."""
     _play_melody(_RICKROLL_MELODY, 0.28)
+
+
+def play_problem_beep() -> None:
+    """The alert when a window stopped or paused itself because of a problem
+    (the player is often away from the PC while the bots run)."""
+    _play_melody(_PROBLEM_MELODY, 0.4)
 
 
 def play_pause_beep(paused: bool) -> None:

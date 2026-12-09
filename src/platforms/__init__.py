@@ -36,6 +36,16 @@ window id on Linux):
                                             on the window's monitor and its SDR
                                             white level (screen_capture.py
                                             reads the window render under HDR)
+    input_blocked(handle) -> bool or None   OPTIONAL (win32 only): Windows drops
+                                            our input to that window (UIPI: the
+                                            game runs as administrator, the bot
+                                            does not)
+    window_at(x, y) -> handle or None       OPTIONAL (win32 only): the top-level
+                                            window a click at that screen point
+                                            reaches
+    window_title(handle) -> str             OPTIONAL (win32 only)
+    modifiers_held() -> set or None         OPTIONAL: {'shift', 'alt'} held on
+                                            the real keyboard
     screen_capture_reliable() -> bool       whether a desktop copy (mss) shows
                                             the game; False under XWayland
     available() -> bool                     the OS API can be reached

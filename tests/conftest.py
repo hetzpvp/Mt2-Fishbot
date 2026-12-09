@@ -40,6 +40,8 @@ for p in (TESTS, os.path.join(ROOT, "src")):
 os.environ["FISHBOT_CONFIG_DIR"] = "."
 # No pause chime or no-bait melody from the speakers while the tests run.
 os.environ["FISHBOT_MUTE"] = "1"
+# The window in English whatever the system language (tests read its texts).
+os.environ["FISHBOT_LANGUAGE"] = "en"
 
 # Test viewer (tools/testviewer): on only when a run folder is given
 # (tools/run_tests.py --viewer, or a run started from the dashboard). Step

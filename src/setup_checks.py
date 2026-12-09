@@ -14,16 +14,17 @@ import cv2
 import numpy as np
 
 import inventory_layout
+from i18n import N_, T, tr
 
 Grab = Callable[[int, int, int, int], Optional[np.ndarray]]
 
 # Positions measured on the game window, and what the player calls them.
 POSITION_LABELS: Dict[str, str] = {
-    **{f"inv_page_{p}_pos": f"Page {p}" for p in range(1, 9)},
-    "drop_button_pos": "Drop / Sell",
-    "confirm_button_pos": "Confirm",
-    "armor_slot_pos": "Spare Armor",
-    "jigsaw_grid_bounds": "Jigsaw grid",
+    **{f"inv_page_{p}_pos": T("Page {n}", n=p) for p in range(1, 9)},
+    "drop_button_pos": N_("Drop / Sell"),
+    "confirm_button_pos": N_("Confirm"),
+    "armor_slot_pos": N_("Spare Armor"),
+    "jigsaw_grid_bounds": N_("Jigsaw grid"),
 }
 FISHING_POSITIONS = [k for k in POSITION_LABELS if k != "jigsaw_grid_bounds"]
 JIGSAW_POSITIONS = [f"inv_page_{p}_pos" for p in range(1, 9)] + ["confirm_button_pos", "jigsaw_grid_bounds"]
@@ -73,12 +74,16 @@ def stale_positions_message(stale: Sequence[Tuple[str, Tuple[int, int]]], size: 
     by_size: Dict[Tuple[int, int], List[str]] = {}
     for key, saved in stale:
         by_size.setdefault(saved, []).append(POSITION_LABELS.get(key, key))
-    lines = [f"  • {', '.join(names)}: set at {w}×{h}" for (w, h), names in sorted(by_size.items())]
-    return (f"The game window{f' {window!r}' if window else ''} is now {size[0]}×{size[1]}, but these positions "
-            f"were set at another size:\n" + "\n".join(lines) +
-            "\n\nEvery position is measured from the window's corner, so after a resize the bot would click "
-            "the wrong places. Set the window back to that size (same resolution / window mode in the game "
-            "options), or set these positions again.")
+    lines = [tr("  • {names}: set at {w}×{h}", names=", ".join(tr(n) for n in names), w=w, h=h)
+             for (w, h), names in sorted(by_size.items())]
+    head = (tr("The game window {window} is now {w}×{h}, but these positions were set at another size:",
+               window=repr(window), w=size[0], h=size[1]) if window else
+            tr("The game window is now {w}×{h}, but these positions were set at another size:",
+               w=size[0], h=size[1]))
+    return (head + "\n" + "\n".join(lines) + "\n\n"
+            + tr("Every position is measured from the window's corner, so after a resize the bot would click "
+                 "the wrong places. Set the window back to that size (same resolution / window mode in the game "
+                 "options), or set these positions again."))
 
 
 # ------------------------------------------------------------ page tabs
@@ -162,9 +167,9 @@ def strip_problem(config: dict, grab: Grab, win_w: int, win_h: int, tab_state: s
     empty = count_empty_slots(grab(*rect))
     if empty is None or empty > 0:
         return None
-    return ("The bot sees no empty inventory slot below the page tabs you set. If the page on screen is "
-            "full, that is expected. Otherwise the tabs are probably not set on the inventory's tabs (or "
-            "the inventory is closed): the bot reads the slots right below them.")
+    return tr("The bot sees no empty inventory slot below the page tabs you set. If the page on screen is "
+              "full, that is expected. Otherwise the tabs are probably not set on the inventory's tabs (or "
+              "the inventory is closed): the bot reads the slots right below them.")
 
 
 # ------------------------------------------------------------ spare armor
@@ -179,9 +184,9 @@ def armor_problem(config: dict, pos: Tuple[int, int], win_w: int, win_h: int) ->
     x, y, w, h = rect
     if x <= pos[0] < x + w and y <= pos[1] < y + h:
         return None
-    return ("That position is not in the inventory grid below the page tabs. It looks like the armor you "
-            "wear (equipment window) or another window: right-clicking it would take your armor off "
-            "instead of swapping it.\n\nPut a second armor in the inventory and set Spare Armor on that one.")
+    return tr("That position is not in the inventory grid below the page tabs. It looks like the armor you "
+              "wear (equipment window) or another window: right-clicking it would take your armor off "
+              "instead of swapping it.\n\nPut a second armor in the inventory and set Spare Armor on that one.")
 
 
 # ------------------------------------------------------------ jigsaw grid
@@ -195,6 +200,6 @@ def grid_problem(config: dict, bounds, frame: Optional[np.ndarray]) -> Optional[
     score, detail = detector.grid_structure(frame, tuple(int(round(float(v))) for v in bounds))
     if score >= float(config.get("jigsaw_grid_min_confidence", 0.6)):
         return None
-    return (f"The rectangle does not line up with the Fish Puzzle grid (score {score:.2f}). Open the Fish "
-            f"Puzzle window in the game, then press Define Grid and lay the ghost grid exactly over the 24 "
-            f"cells: the bot only clicks where it sees that grid.")
+    return tr("The rectangle does not line up with the Fish Puzzle grid (score {score:.2f}). Open the Fish "
+              "Puzzle window in the game, then press Define Grid and lay the ghost grid exactly over the 24 "
+              "cells: the bot only clicks where it sees that grid.", score=score)

@@ -18,6 +18,8 @@ import numpy as np
 
 from jigsaw_detector import CrateSlotState, CrateTarget, JigsawActionResult, JigsawDetector, JigsawGridResult
 import diag
+import humanize
+from i18n import N_, T, prefixed
 from humanize import Humanizer
 from input_backend import create_mouse_backend
 import screen_capture
@@ -223,38 +225,39 @@ def layout_problem(config: dict, win_w: Optional[int] = None, win_h: Optional[in
         except Exception:
             diag.exc("layout check: inventory strip")
     pad = 6
-    fix_window = ("Move the puzzle window away from the middle of the game screen (for example to the "
-                  "top left), so the game's confirm dialog no longer covers it. Then press Set Confirm "
-                  "again (and Define Grid, if you defined the grid by hand).")
+    fix_window = T("Move the puzzle window away from the middle of the game screen (for example to the "
+                   "top left), so the game's confirm dialog no longer covers it. Then press Set Confirm "
+                   "again (and Define Grid, if you defined the grid by hand).")
     for what, (x, y) in (("confirm", (cx, cy)), ("park", park)):
         lies_on = None
         if gx - pad <= x < gx + gw + pad and gy - pad <= y < gy + gh + pad:
-            lies_on = "puzzle grid"
+            lies_on = N_("puzzle grid")
         else:
             for section, (sx, sy) in slots.items():
                 if abs(x - sx) <= 22 and abs(y - sy) <= 20:
-                    lies_on = f"{section} crate slot"
+                    lies_on = (N_("normal crate slot") if section == "normal" else
+                               N_("special crate slot") if section == "special" else f"{section} crate slot")
                     break
         if lies_on is None and strip is not None:
             ix, iy, iw, ih = strip
             if ix <= x < ix + iw and iy <= y < iy + ih:
-                lies_on = "inventory"
+                lies_on = N_("inventory")
         if lies_on is None:
             continue
         if what == "confirm":
-            head = (f"The Confirm point ({x}, {y}) lies on the {lies_on}. The bot clicks it every time it "
-                    f"confirms a dialog; there it would click the {lies_on} instead whenever the dialog is "
-                    f"slow to appear.")
+            head = T("The Confirm point ({x}, {y}) lies on the {lies_on}. The bot clicks it every time it "
+                     "confirms a dialog; there it would click the {lies_on} instead whenever the dialog is "
+                     "slow to appear.", x=x, y=y, lies_on=lies_on)
         else:
-            head = (f"While it holds a piece, the bot rests the cursor beside the Confirm point, at "
-                    f"({x}, {y}) — that is on the {lies_on}, where the held piece could be dropped by "
-                    f"accident.")
+            head = T("While it holds a piece, the bot rests the cursor beside the Confirm point, at "
+                     "({x}, {y}) — that is on the {lies_on}, where the held piece could be dropped by "
+                     "accident.", x=x, y=y, lies_on=lies_on)
         if lies_on == "inventory":
-            fix = ("Move the puzzle window so the game's confirm dialog does not open over the inventory "
-                   "(or move the inventory), then press Set Confirm again.")
+            fix = T("Move the puzzle window so the game's confirm dialog does not open over the inventory "
+                    "(or move the inventory), then press Set Confirm again.")
         else:
             fix = fix_window
-        return LayoutProblem(what, lies_on, (x, y), f"{head}\n\n{fix}", "jigsaw_layout")
+        return LayoutProblem(what, lies_on, (x, y), T("{head}\n\n{fix}", head=head, fix=fix), "jigsaw_layout")
     return None
 
 
@@ -383,6 +386,7 @@ class JigsawBot:
         # Does this server ask "Place the piece here?" after a click on the
         # board? Learned once (see _place_click) and saved; None until known.
         self.on_setting_learned = None   # callback(key, value): the GUI saves it in the settings
+        self.on_problem = None           # callback(text): paused or stopped by itself (the GUI alerts)
         saved = self._setting("jigsaw_place_dialog")
         self._place_dialog: Optional[bool] = saved if isinstance(saved, bool) else None
         self._place_baseline: Optional[np.ndarray] = None   # Confirm area right before the last placement click
@@ -432,9 +436,14 @@ class JigsawBot:
         self.human.diag_tag = self.diag_tag
         self.human.window_rect = getattr(window_manager, "get_window_rect", None)
         self.human.gate = self._input_gate
+        self.human.cover_check = getattr(window_manager, "covering_window", None)
+        self.human.on_covered = lambda title: self._status(
+            T("A window ({title}) covers the game where the bot clicks — click not sent. Close it.", title=title))
 
     def start(self) -> None:
         diag.set_thread_tag(self.diag_tag)
+        humanize.CHECK_USER_INPUT = bool(self.config.get("pause_on_mouse_move", True))
+        humanize.forget_cursor()
         if diag.ENABLED:
             self._diag_header()
         if DEBUG_PRINTS or diag.ENABLED:
@@ -448,23 +457,33 @@ class JigsawBot:
 
         try:
             if self.confirm_button_pos is None:
-                self._status("Jigsaw bot requires Confirm Button Coords in Fishbot action coordinates")
+                self._status(T("Jigsaw bot requires Confirm Button Coords in Fishbot action coordinates"))
                 if DEBUG_PRINTS or diag.ENABLED:
                     self._dbg(f"[JigsawBot W{self.bot_id + 1}] start() aborted: confirm_button_pos not configured")
                 return
             if not self.config.get("jigsaw_grid_bounds") and not self.detector.auto_grid():
-                self._status("Jigsaw bot requires Define Grid setup before starting")
+                self._status(T("Jigsaw bot requires Define Grid setup before starting"))
                 if DEBUG_PRINTS or diag.ENABLED:
                     self._dbg(f"[JigsawBot W{self.bot_id + 1}] start() aborted: jigsaw_grid_bounds not configured")
                 return
+            if getattr(self.window_manager, "input_blocked", lambda: None)() is True:
+                # Windows would drop every click: the game runs as
+                # administrator and the bot does not (see FishingBot)
+                self.stop_reason = "input_blocked"
+                diag.event("DECISION", "STOP reason=input_blocked", kind="stop", tag=self.diag_tag, recent=True)
+                self._status(T("Not started: this game runs as administrator and the bot does not, so "
+                               "Windows blocks every click the bot sends to it. Close the bot and "
+                               "start it as administrator (right-click → Run as administrator)."))
+                self._report_problem(T("Not started: start the bot as administrator"))
+                return
             screen_capture.register_active(self.capture)
-            self._status("Jigsaw bot started")
+            self._status(T("Jigsaw bot started"))
             if DEBUG_PRINTS or diag.ENABLED:
                 self._dbg(f"[JigsawBot W{self.bot_id + 1}] loading solver…")
             self.solver = get_solver()
             if DEBUG_PRINTS or diag.ENABLED:
                 self._dbg(f"[JigsawBot W{self.bot_id + 1}] solver loaded; entering run loop")
-            self._activate_window_for_jigsaw("Activate jigsaw window before solver loop")
+            self._activate_window_for_jigsaw(T("Activate jigsaw window before solver loop"))
             if not self._refuse_overlapping_windows():
                 return
             if self.detector.auto_grid():
@@ -477,20 +496,22 @@ class JigsawBot:
             if problem:
                 self.stop_reason = "bad_layout"
                 diag.event("DECISION", "STOP reason=bad_layout", kind="stop", tag=self.diag_tag, recent=True)
-                self._status(f"Not started: {problem}")
+                self._status(T("Not started: {problem}", problem=problem))
+                self._report_problem(T("Not started: {problem}", problem=problem))
                 return
             self._run_loop()
         except Exception as e:
             # Without this the worker thread died silently (the traceback goes
             # to a console the packaged app does not have).
             diag.exc("jigsaw bot stopped by an error", tag=self.diag_tag)
-            self._status(f"Jigsaw bot stopped by an error: {type(e).__name__}: {e}")
+            self._status(T("Jigsaw bot stopped by an error: {name}: {e}", name=type(e).__name__, e=e))
+            self._report_problem(T("Jigsaw bot stopped by an error: {name}: {e}", name=type(e).__name__, e=e))
             if DEBUG_PRINTS:
                 import traceback
                 traceback.print_exc()
         finally:
             self.running = False
-            self._status("Jigsaw bot stopped")
+            self._status(T("Jigsaw bot stopped"))
             if DEBUG_PRINTS or diag.ENABLED:
                 self._dbg(f"[JigsawBot W{self.bot_id + 1}] stopped; crates_completed={self.crates_completed}")
 
@@ -526,8 +547,10 @@ class JigsawBot:
         paused = (not self.paused) if paused is None else bool(paused)
         if paused == self.paused:
             return
+        if not paused:
+            humanize.forget_cursor()   # where the player left the cursor is fine
         self.paused = paused
-        status_msg = "Jigsaw bot paused (press F5 to resume)" if self.paused else "Jigsaw bot resumed"
+        status_msg = T("Jigsaw bot paused (press F5 to resume)") if self.paused else T("Jigsaw bot resumed")
         self._status(status_msg)
         if self.on_pause_change is not None:
             try:
@@ -645,7 +668,7 @@ class JigsawBot:
                 continue
 
             if not self.window_manager.is_window_available():
-                self._status("Game window is no longer available; stopping")
+                self._status(T("Game window is no longer available; stopping"))
                 self.running = False
                 return
 
@@ -655,7 +678,7 @@ class JigsawBot:
 
             if self.step_mode:
                 self._debug_update("step_wait", f"Waiting for step (iteration {iteration})")
-                self._status(f"Step mode — press Step to run iteration {iteration}")
+                self._status(T("Step mode — press Step to run iteration {iteration}", iteration=iteration))
                 self._step_event.clear()
                 self._step_event.wait()
                 if not self.running:
@@ -693,12 +716,13 @@ class JigsawBot:
                     self._dbg(f"[JigsawBot W{self.bot_id + 1}] grid not found; failure_count={failure_count}")
                 if grid.grid_bounds is None and self.detector.auto_grid():
                     if failure_count == 1:
-                        self._status("Fish Puzzle window not found in this game window — looking again")
+                        self._status(T("Fish Puzzle window not found in this game window — looking again"))
                 elif grid.grid_bounds is None:
-                    self._status("Fishing Jigsaw grid is not configured or is outside the window")
+                    self._status(T("Fishing Jigsaw grid is not configured or is outside the window"))
                 elif failure_count == 1:
-                    self._status(f"Puzzle window not found at the configured grid "
-                                 f"(score {grid.confidence:.2f}) — looking again")
+                    self._status(T("Puzzle window not found at the configured grid (score "
+                                   "{confidence:.2f}) — looking again",
+                                   confidence=grid.confidence))
                 self._save_debug(frame, "grid_not_found")
                 if diag.ENABLED and failure_count in (1, 5, 20):
                     diag.image("jigsaw_grid_not_found", frame, tag=self.diag_tag,
@@ -710,12 +734,14 @@ class JigsawBot:
                     # covered. Nothing is clicked until the player looks.
                     failure_count = 0
                     if self.detector.auto_grid():
-                        self._pause("puzzle window not found in this game window — open the Fish Puzzle window "
-                                    "(anywhere but the middle of the screen, where the game's dialogs "
-                                    "open) and make sure nothing covers it, then resume")
+                        self._pause(T("puzzle window not found in this game window — open the Fish "
+                                      "Puzzle window (anywhere but the middle of the screen, where the "
+                                      "game's dialogs open) and make sure nothing covers it, then "
+                                      "resume"))
                     else:
-                        self._pause("puzzle window not found at the configured grid — open the Fishing "
-                                    "Jigsaw window where the grid was defined (or define the grid again)")
+                        self._pause(T("puzzle window not found at the configured grid — open the "
+                                      "Fishing Jigsaw window where the grid was defined (or define the "
+                                      "grid again)"))
                     continue
                 time.sleep(min(1.5, 0.25 + failure_count * 0.1))
                 continue
@@ -796,15 +822,16 @@ class JigsawBot:
                                          f"pausing instead of opening a crate", tag=self.diag_tag)
                     self._hand_rounds = 0
                     self._check_hand = cursor_rel   # looked at again after the resume
-                    self._pause("a piece stays on the cursor and could not be placed or discarded — "
-                                "discard it by hand (or move whatever is mistaken for one), then resume")
+                    self._pause(T("a piece stays on the cursor and could not be placed or discarded — "
+                                  "discard it by hand (or move whatever is mistaken for one), then "
+                                  "resume"))
                     continue
                 else:
                     if time.perf_counter() - self._foreign_seen_at > 5.0:
                         # Someone else's dialog lately (it takes the clicks
                         # meant for the discard): that round does not count
                         self._hand_rounds += 1
-                    self._status("A piece is still on the cursor; playing it before opening a crate")
+                    self._status(T("A piece is still on the cursor; playing it before opening a crate"))
             if not self.running:
                 return
 
@@ -826,12 +853,12 @@ class JigsawBot:
                     if not self.running:
                         return
                     if room is False:
-                        self._pause("every inventory page is full — make room for the puzzle rewards, "
-                                    "then resume")
+                        self._pause(T("every inventory page is full — make room for the puzzle "
+                                      "rewards, then resume"))
                         continue
                     self._room_checked = True
                 if not available_sections:
-                    self._status("No jigsaw crates left in the slot or the inventory; stopping")
+                    self._status(T("No jigsaw crates left in the slot or the inventory; stopping"))
                     if DEBUG_PRINTS or diag.ENABLED:
                         self._dbg(f"[JigsawBot W{self.bot_id + 1}] no crates available; stopping loop")
                     self.running = False
@@ -886,8 +913,10 @@ class JigsawBot:
                 # as full here, any piece would be discarded: the result was
                 # missed, or the cells read wrong. A crate is not spent on that.
                 self._full_board_tried = False
-                self._pause("the board reads as completely full — finish or close the result dialog"
-                            + ("" if grid.source == "auto" else ", or re-align the grid with Define Grid"))
+                self._pause(T("the board reads as completely full — finish or close the result dialog")
+                            if grid.source == "auto" else
+                            T("the board reads as completely full — finish or close the result dialog, or "
+                              "re-align the grid with Define Grid"))
                 continue
 
             if piece is None:
@@ -897,10 +926,10 @@ class JigsawBot:
                     if priority in ("special_when_better", "special_first") and "normal" not in slots.available:
                         # Only special crates are left and their piece has no
                         # room on this board: nothing more can be done.
-                        self._status("No normal jigsaw crates left and the special piece does not fit; stopping")
+                        self._status(T("No normal jigsaw crates left and the special piece does not fit; stopping"))
                         self.running = False
                         return
-                    self._pause("No crate target detected")
+                    self._pause(T("No crate target detected"))
                     continue
                 section = crate.section
                 self._debug_update(
@@ -945,9 +974,9 @@ class JigsawBot:
                     limit = int(self.config.get("jigsaw_max_unopened_crates", 3))
                     if limit > 0 and self._no_dialog_rounds >= limit:
                         self._no_dialog_rounds = 0
-                        self._pause("the crate did not open (no \"Open this box?\" came) several times in a "
-                                    "row — check that nothing covers the puzzle window and the Confirm "
-                                    "coordinate, then resume")
+                        self._pause(T("the crate did not open (no \"Open this box?\" came) several times "
+                                      "in a row — check that nothing covers the puzzle window and the "
+                                      "Confirm coordinate, then resume"))
                     time.sleep(action_delay)
                     continue
                 self._no_dialog_rounds = 0
@@ -961,7 +990,7 @@ class JigsawBot:
                     # click had already been sent, so it is still waiting.
                     # Confirm once more and look again.
                     self._click_lost("crate dialog still open after its Yes")
-                    self._click_window_point(self.confirm_button_pos, "Confirm crate again (no piece seen)",
+                    self._click_window_point(self.confirm_button_pos, T("Confirm crate again (no piece seen)"),
                                              guard=lambda: self._own_dialog("crate"))
                     cursor_rel = self._park_cursor(cursor_rel)
                     time.sleep(retry_delay)
@@ -1008,7 +1037,7 @@ class JigsawBot:
                     # Nothing piece-colored at the cursor at all: no piece is
                     # held, so a right-click and a confirm would only land on
                     # whatever is under them. Look at the hand next round.
-                    self._status("No piece on the cursor after opening the crate; nothing to discard")
+                    self._status(T("No piece on the cursor after opening the crate; nothing to discard"))
                 elif time.perf_counter() - self._foreign_seen_at < self._FOREIGN_COVERS_FOR:
                     # Someone else's dialog came up a moment ago: what is
                     # colored at the cursor may be that dialog (chaos round 8
@@ -1017,17 +1046,19 @@ class JigsawBot:
                     # waits for it to go and looks at the hand again.
                     diag.log("DECISION", "unrecognized colors at the cursor right after someone else's dialog: "
                                          "not discarded, the hand is looked at again", tag=self.diag_tag)
-                    self._status("Something covers the cursor (another dialog?); looking at the hand again")
+                    self._status(T("Something covers the cursor (another dialog?); looking at the hand again"))
                     self._unknown_streak -= 1     # a covered cursor proves nothing about the pieces
                 else:
-                    self._status(f"No recognizable piece on the cursor (confidence {piece.confidence:.2f}); "
-                                 f"discarding")
-                    self._discard_piece(cursor_rel, "unknown piece", verify=False)
+                    self._status(T("No recognizable piece on the cursor (confidence {confidence:.2f}); "
+                                   "discarding",
+                                   confidence=piece.confidence))
+                    self._discard_piece(cursor_rel, T("unknown piece"), verify=False)
                 self._check_hand = cursor_rel
                 if self._unknown_streak >= int(self.config.get("jigsaw_max_unknown_pieces", 3)):
                     self._unknown_streak = 0
-                    self._pause("no piece could be recognized several times in a row — check that the "
-                                "puzzle window is open and not covered, and the Confirm coordinate")
+                    self._pause(T("no piece could be recognized several times in a row — check that "
+                                  "the puzzle window is open and not covered, and the Confirm "
+                                  "coordinate"))
                 self._end_round_hold()
                 time.sleep(action_delay)
                 continue
@@ -1045,7 +1076,7 @@ class JigsawBot:
             if spec is None:
                 if DEBUG_PRINTS or diag.ENABLED:
                     self._dbg(f"[JigsawBot W{self.bot_id + 1}] unsupported piece '{piece.piece_id}'; pausing")
-                self._pause(f"Unsupported piece '{piece.piece_id}'")
+                self._pause(T("Unsupported piece '{piece_id}'", piece_id=piece.piece_id))
                 continue
 
             # Store the figure index for _target_for_action to calculate proper click position
@@ -1154,8 +1185,9 @@ class JigsawBot:
                 limit = int(self.config.get("jigsaw_max_consecutive_discards", 12))
                 if self.running and not self.paused and limit > 0 and self._discard_streak >= limit - 1e-6:
                     self._discard_streak = 0
-                    self._pause(f"{limit} pieces in a row were discarded — check that the board is read "
-                                f"correctly (grid alignment, nothing covering the puzzle)")
+                    self._pause(T("{limit} pieces in a row were discarded — check that the board is "
+                                  "read correctly (grid alignment, nothing covering the puzzle)",
+                                  limit=limit))
             # The round's input is done: the other windows get the mouse while
             # this one waits for its result dialog (if any) and its next round.
             self._end_round_hold()
@@ -1179,19 +1211,20 @@ class JigsawBot:
         if frame_usable(frame):
             if self._capture_bad_since is not None:
                 diag.log("STATE", "capture usable again", tag=self.diag_tag)
-                self._status("Game window visible again — carrying on")
+                self._status(T("Game window visible again — carrying on"))
             self._capture_bad_since = None
             return True
         now = time.perf_counter()
         if self._capture_bad_since is None:
             self._capture_bad_since = now
             diag.log("STATE", "capture shows nothing usable (black or failed): no action", tag=self.diag_tag)
-            self._status("The game window shows nothing (black or failed capture) — waiting. "
-                         "Restore or uncover the window.")
+            self._status(T("The game window shows nothing (black or failed capture) — waiting. Restore "
+                           "or uncover the window."))
         elif now - self._capture_bad_since >= self._CAPTURE_STOP_AFTER:
             self.stop_reason = "capture_unavailable"
             diag.event("DECISION", "STOP reason=capture_unavailable", kind="stop", tag=self.diag_tag, recent=True)
-            self._status(f"The game window could not be seen for {self._CAPTURE_STOP_AFTER:.0f} s; stopping")
+            self._status(T("The game window could not be seen for {capture_stop_after:.0f} s; stopping",
+                           capture_stop_after=self._CAPTURE_STOP_AFTER))
             self.running = False
             return False
         time.sleep(0.25)
@@ -1242,8 +1275,9 @@ class JigsawBot:
             return True
         self.stop_reason = "capture_overlap"
         diag.event("DECISION", "STOP reason=capture_overlap", kind="stop", tag=self.diag_tag, recent=True)
-        self._status(f"This game window overlaps {', '.join(peers)}, and this client can only be read "
-                     f"from the screen. Move the game windows apart so none covers another. Not started.")
+        self._status(T("This game window overlaps {join}, and this client can only be read from the "
+                       "screen. Move the game windows apart so none covers another. Not started.",
+                       join=', '.join(peers)))
         self.running = False
         return False
 
@@ -1502,7 +1536,8 @@ class JigsawBot:
             return frame, frame_gray, grid, slots
 
         missing_names = ", ".join(sorted(to_refill))
-        self._status(f"Missing jigsaw crate slot(s): {missing_names}; searching inventory")
+        self._status(T("Missing jigsaw crate slot(s): {missing_names}; searching inventory",
+                       missing_names=missing_names))
         if DEBUG_PRINTS or diag.ENABLED:
             self._dbg(f"[JigsawBot W{self.bot_id + 1}] refilling missing: {missing_names}")
         placed_any = self._refill_missing_crates(to_refill, slots.centers)
@@ -1560,7 +1595,7 @@ class JigsawBot:
             return ["special", "normal"]
         gain = float(expected_normal(board)) - float(ranked[0].expected_rounds)
         if gain >= float(self.config.get("jigsaw_special_min_gain", 1.0)):
-            self._status(f"Special crate saves about {gain:.1f} rounds on this board; using it")
+            self._status(T("Special crate saves about {gain:.1f} rounds on this board; using it", gain=gain))
             return ["special"]
         return ["normal"]
 
@@ -1596,7 +1631,7 @@ class JigsawBot:
         if DEBUG_PRINTS or diag.ENABLED:
             self._dbg(f"[JigsawBot W{self.bot_id + 1}] _refill_missing_crates: missing={sorted(missing)} pages={[p[0]+1 for p in pages]}")
         if not pages:
-            self._status("Inventory page coordinates are not configured for jigsaw crate search")
+            self._status(T("Inventory page coordinates are not configured for jigsaw crate search"))
             if DEBUG_PRINTS or diag.ENABLED:
                 self._dbg(f"[JigsawBot W{self.bot_id + 1}] no inventory pages configured; aborting refill")
             return False
@@ -1639,12 +1674,13 @@ class JigsawBot:
         if needed and self.running and not self.paused:
             if unsearched:
                 # Not every page could be looked at: no verdict on what is left.
-                self._status(f"Inventory page(s) {unsearched} could not be opened (window not in front); "
-                             f"searching again next round")
+                self._status(T("Inventory page(s) {unsearched} could not be opened (window not in "
+                               "front); searching again next round",
+                               unsearched=unsearched))
             else:
                 # Every configured page was searched: there are none left.
                 self._exhausted_sections |= needed
-                self._status(f"No {', '.join(sorted(needed))} jigsaw crate in the inventory")
+                self._status(T("No {join} jigsaw crate in the inventory", join=', '.join(sorted(needed))))
         return placed_any
 
     # The fishing bot's empty-slot template and score (FishingBot.
@@ -1706,7 +1742,7 @@ class JigsawBot:
         pages = self._configured_inventory_pages()
         if not pages:
             return None
-        self._status("Checking that the inventory has room for the puzzle reward")
+        self._status(T("Checking that the inventory has room for the puzzle reward"))
         unknown = here is None
         for page_idx, page_pos in pages:
             if not self.running:
@@ -1740,7 +1776,7 @@ class JigsawBot:
         """Clicks an inventory page tab. False when the click could not be
         sent (window not in front): the page on screen is then another one
         and must not be searched as this page."""
-        self._status(f"Searching inventory page {page_idx + 1} for jigsaw crates")
+        self._status(T("Searching inventory page {value} for jigsaw crates", value=page_idx + 1))
         self._debug_update("inventory_page", f"page {page_idx + 1}", inventory_page=page_idx + 1)
         if self.dry_run:
             self._current_inv_page = page_idx
@@ -1847,7 +1883,8 @@ class JigsawBot:
                 continue                       # that is a crate of the other kind
             if best_pos is not None:
                 found[section] = best_pos
-                self._status(f"Found {section} jigsaw crate in inventory (confidence {best_conf:.2f})")
+                self._status(T("Found {section} jigsaw crate in inventory (confidence {best_conf:.2f})",
+                               section=section, best_conf=best_conf))
                 self._debug_update(
                     "inventory_found",
                     f"{section} at {best_pos} conf={best_conf:.2f}",
@@ -1895,7 +1932,7 @@ class JigsawBot:
         inventory_pos: Tuple[int, int],
         slot_pos: Tuple[int, int],
     ) -> bool:
-        self._status(f"Placing {section} jigsaw crate into its slot")
+        self._status(T("Placing {section} jigsaw crate into its slot", section=section))
         self._debug_update(
             "inventory_place",
             f"{section} inventory={inventory_pos} slot={slot_pos}",
@@ -1949,8 +1986,9 @@ class JigsawBot:
             if section in self.detector.detect_crate_slots(frame, grid).available:
                 return True
             if attempt < 2:
-                self._status(f"The {section} crate did not arrive in its slot; clicking the slot again")
-                self._click_window_point(slot_pos, f"Place {section} jigsaw crate (retry)", park_at=park)
+                self._status(T("The {section} crate did not arrive in its slot; clicking the slot again",
+                               section=section))
+                self._click_window_point(slot_pos, T("Place {section} jigsaw crate (retry)", section=section), park_at=park)
         self._put_crate_back(section, inventory_pos, park)
         return False
 
@@ -1961,14 +1999,17 @@ class JigsawBot:
         now), check it is there, and pause either way — the player has to
         see why the slot does not take it."""
         back_point = self._strip_point(inventory_pos)
-        self._click_window_point(back_point, f"Put {section} jigsaw crate back into the inventory", park_at=park)
+        self._click_window_point(back_point, T("Put {section} jigsaw crate back into the inventory",
+                                               section=section), park_at=park)
         time.sleep(max(float(self.config.get("jigsaw_action_delay", 0.08)), 0.05))
         back = section in self._find_inventory_crates(self.capture_inventory_area(), {section})
         diag.log("DECISION", f"{section} crate did not arrive in its slot: put back into the inventory={back}",
                  tag=self.diag_tag)
-        self._pause(f"the {section} crate could not be placed into its slot"
-                    + (" (put back into the inventory)" if back else
-                       " and may still be on the cursor — check before resuming"))
+        crate = T("normal crate") if section == "normal" else T("special crate") if section == "special" else section
+        self._pause(T("the {crate} could not be placed into its slot (put back into the inventory)", crate=crate)
+                    if back else
+                    T("the {crate} could not be placed into its slot and may still be on the cursor — check "
+                      "before resuming", crate=crate))
 
     def _decide_action(self, grid: JigsawGridResult, spec: PieceSpec) -> Tuple[JigsawActionResult, dict]:
         if DEBUG_PRINTS or diag.ENABLED:
@@ -2122,7 +2163,7 @@ class JigsawBot:
         if decision.action == "place" and decision.target is not None:
             if DEBUG_PRINTS or diag.ENABLED:
                 self._dbg(f"[JigsawBot W{self.bot_id + 1}] placing piece at {decision.target}")
-            self._place_click(decision.target, f"Place jigsaw piece ({decision.reason})", cursor_rel)
+            self._place_click(decision.target, T("Place jigsaw piece ({reason})", reason=decision.reason), cursor_rel)
             return
 
         self._discard_piece(cursor_rel, decision.reason)
@@ -2157,7 +2198,7 @@ class JigsawBot:
             self._place_dialog = True
             self._learn_setting("jigsaw_place_dialog", True)
             self._last_place_confirmed = self._click_window_point(
-                self.confirm_button_pos, "Confirm placement", park_at=cursor_rel,
+                self.confirm_button_pos, T("Confirm placement"), park_at=cursor_rel,
                 guard=lambda: self._own_dialog("place"))
             return True
         if baseline is not None and self._place_dialog is True and self.running:
@@ -2194,8 +2235,8 @@ class JigsawBot:
         if time.perf_counter() - self._foreign_seen_at < self._CALM_FOR:
             diag.log("DECISION", "discard of an unrecognized piece, its dialog's text not proven yet and someone "
                                  "else's dialog seen lately: no Yes", tag=self.diag_tag)
-            self._status("A dialog came after discarding an unrecognized piece, with other dialogs around; "
-                         "not clicking Yes")
+            self._status(T("A dialog came after discarding an unrecognized piece, with other dialogs "
+                           "around; not clicking Yes"))
             return False
         return True
 
@@ -2207,7 +2248,7 @@ class JigsawBot:
         self._asked = ("discard", time.perf_counter())
         if DEBUG_PRINTS or diag.ENABLED:
             self._dbg(f"[JigsawBot W{self.bot_id + 1}] discarding piece: {reason}")
-        self._status(f"Discarding jigsaw piece: {reason}")
+        self._status(T("Discarding jigsaw piece: {reason}", reason=reason))
         # The held piece is drawn on top of the dialog. At the parked point
         # (just right of Confirm) a 3x2 piece hides the whole Confirm area and
         # the bigger normal pieces most of it, so the dialog would never be
@@ -2220,10 +2261,10 @@ class JigsawBot:
         # Right-clicked where the piece now is: anywhere off the board asks
         # "Discard this piece?", and the watched area stays clear of it.
         at = watch if watch is not None else cursor_rel
-        self._right_click_current_position("Discard jigsaw piece", at)
+        self._right_click_current_position(T("Discard jigsaw piece"), at)
         dialog_up = self._wait_for_dialog(
             baseline, float(self.config.get("jigsaw_discard_dialog_min", 0.0)),
-            click_again=lambda: self._right_click_current_position("Discard jigsaw piece (again)", at))
+            click_again=lambda: self._right_click_current_position(T("Discard jigsaw piece (again)"), at))
         if not self.running:
             return   # stopped while waiting: leave the dialog alone
         if not dialog_up and not self.dry_run and self.confirm_button_pos is not None:
@@ -2232,10 +2273,10 @@ class JigsawBot:
             # the game world. The piece may still be held: the next round
             # looks at the hand.
             if baseline is None:
-                self._status("Could not read the Confirm area; not clicking Confirm")
+                self._status(T("Could not read the Confirm area; not clicking Confirm"))
                 diag.log("DECISION", "discard: confirm area unreadable -> confirm not clicked", tag=self.diag_tag)
             else:
-                self._status("No discard dialog appeared; not clicking Confirm")
+                self._status(T("No discard dialog appeared; not clicking Confirm"))
                 diag.log("DECISION", "discard: no dialog seen -> confirm not clicked", tag=self.diag_tag)
                 self._on_foreign_yes(self.confirm_button_pos)   # notes an invite over it (_foreign_seen_at)
             self._check_hand = cursor_rel
@@ -2252,12 +2293,12 @@ class JigsawBot:
             # piece in hand for the next round.
             diag.log("DECISION", "dialog came only in the late wait after discarding an unrecognized piece, the "
                                  "discard text not proven: answered No, not Yes", tag=self.diag_tag)
-            self._status("A dialog came late after discarding an unrecognized piece; answering No, not Yes")
+            self._status(T("A dialog came late after discarding an unrecognized piece; answering No, not Yes"))
             self._foreign_seen_at = time.perf_counter()
             self._click_no(park_at=self._parked_point())
             self._check_hand = cursor_rel
             return
-        if not self._click_window_point(self.confirm_button_pos, "Confirm discard",
+        if not self._click_window_point(self.confirm_button_pos, T("Confirm discard"),
                                         park_at=(cursor_rel if verify else None) or self._parked_point(),
                                         guard=lambda: self._discard_dialog_ok(verify)):
             self._check_hand = cursor_rel
@@ -2303,13 +2344,13 @@ class JigsawBot:
             self._move_held_piece(watch)
         if baseline is not None and dialog_watch.still_up(self._dialog_grab, self.confirm_button_pos, baseline):
             self._click_lost("discard dialog still open after its Yes")
-            self._status("The discard dialog is still open; confirming again")
-            self._click_window_point(self.confirm_button_pos, "Confirm discard again", park_at=cursor_rel,
+            self._status(T("The discard dialog is still open; confirming again"))
+            self._click_window_point(self.confirm_button_pos, T("Confirm discard again"), park_at=cursor_rel,
                                      guard=lambda: self._discard_dialog_ok(True))   # only for a recognized piece
         else:
             diag.log("DECISION", "discard: piece still held but no dialog open -> no second confirm "
                                  "(a confirm click now would ask to discard again)", tag=self.diag_tag)
-            self._status("The piece is still on the cursor after the discard; looking at it again next round")
+            self._status(T("The piece is still on the cursor after the discard; looking at it again next round"))
             if watch is not None:
                 self._park_cursor(cursor_rel)
         self._check_hand = cursor_rel
@@ -2429,13 +2470,13 @@ class JigsawBot:
         self._stale_dialog_rounds += 1
         if self._stale_dialog_rounds > 2:
             self._stale_dialog_rounds = 0
-            self._pause("a dialog stays open over the Confirm button (or something covers "
-                        "it) — close it by hand, check the Confirm coordinate, then resume")
+            self._pause(T("a dialog stays open over the Confirm button (or something covers it) — "
+                          "close it by hand, check the Confirm coordinate, then resume"))
             return True
         result_ok = self._result_dialog_left_open()
         diag.log("DECISION", "a dialog is still open before the round: confirming it first"
                  + (f" (the result dialog: its OK at {result_ok})" if result_ok else ""), tag=self.diag_tag)
-        self._status("A dialog from the last round is still open; confirming it first")
+        self._status(T("A dialog from the last round is still open; confirming it first"))
         held = self._check_hand
         target = result_ok or self.confirm_button_pos
         place = result_ok is None and not self.dry_run and self._own_question_open() == "place"
@@ -2550,13 +2591,14 @@ class JigsawBot:
         self._foreign_seen_at = now
         if self._foreign_since is None:
             self._foreign_since = now
-            self._status("A dialog that is not the jigsaw's is open over the Confirm button "
-                         "(an invite or a notice?); waiting for it to close")
+            self._status(T("A dialog that is not the jigsaw's is open over the Confirm button (an "
+                           "invite or a notice?); waiting for it to close"))
         wait = float(self.config.get("jigsaw_foreign_dialog_wait", 30.0))
         if now - self._foreign_since > wait:
             self._foreign_since = None
-            self._pause(f"a dialog that is not the jigsaw's (an invite, a notice) has been open over "
-                        f"the Confirm button for {wait:g} s — answer it by hand, then resume")
+            self._pause(T("a dialog that is not the jigsaw's (an invite, a notice) has been open over "
+                          "the Confirm button for {wait:g} s — answer it by hand, then resume",
+                          wait=wait))
         return True
 
     _FOREIGN_POLL = 0.25        # s between reads while someone else's dialog is open
@@ -2594,8 +2636,8 @@ class JigsawBot:
         diag.log("DECISION", f"unknown question {now - at:.1f}s after a board click whose piece did not land, "
                              f"the held piece hidden: the game's own question, answered No", tag=self.diag_tag)
         self._no_answers += 1
-        self._status("The game asked something the bot does not know after its board click; answering No "
-                     "and playing the piece again")
+        self._status(T("The game asked something the bot does not know after its board click; "
+                       "answering No and playing the piece again"))
         if not self._click_no(park_at=cursor, mask=mask):
             return False
         self._check_hand = cursor
@@ -2626,7 +2668,7 @@ class JigsawBot:
             return dialog_watch.still_up(self._dialog_grab, self.confirm_button_pos, self._confirm_clear,
                                          what=self._YES_LOOK, owner=self.bot_id)
 
-        return self._click_window_point((cx + offset, cy), "Answer No", park_at=park_at, guard=same_question)
+        return self._click_window_point((cx + offset, cy), T("Answer No"), park_at=park_at, guard=same_question)
 
     def _watch_foreign_dialog(self) -> None:
         """Waits, without the input lock, while someone else's dialog stays
@@ -2957,7 +2999,9 @@ class JigsawBot:
             diag.exc("foreign dialog picture", tag=self.diag_tag)
         self._foreign_seen_at = time.perf_counter()
         if kind:
-            self._status(f"A dialog that is not the jigsaw's came up over the {kind} dialog; not clicking Yes")
+            self._status(T("A dialog that is not the jigsaw's came up over the {kind} dialog; not "
+                           "clicking Yes",
+                           kind=kind))
         return False
 
     _ASKED_RECENT = 15.0    # s: a dialog found open this soon after the bot asked for one
@@ -3229,16 +3273,16 @@ class JigsawBot:
             # answered, not clicked through (a board click behind it does nothing).
             if self._last_place_confirmed:
                 self._click_lost("placement dialog still open after its Yes")
-            self._status("The placement dialog is still open; confirming it")
-            retry_sent = self._click_window_point(self.confirm_button_pos, "Confirm placement (late dialog)",
+            self._status(T("The placement dialog is still open; confirming it"))
+            retry_sent = self._click_window_point(self.confirm_button_pos, T("Confirm placement (late dialog)"),
                                                   park_at=cursor_rel, guard=lambda: self._own_dialog("place"))
             if retry_sent:
                 late_yes_at = time.perf_counter()
             self._place_dialog = True
             self._learn_setting("jigsaw_place_dialog", True)
         else:
-            self._status("Placement did not show up on the board; clicking again")
-            retry_sent = self._place_click(decision.target, "Place jigsaw piece (retry)", cursor_rel)
+            self._status(T("Placement did not show up on the board; clicking again"))
+            retry_sent = self._place_click(decision.target, T("Place jigsaw piece (retry)"), cursor_rel)
         grid, matched = self._await_board(expected, timeout)
         self._board_after_place = grid.board_mask if grid is not None and grid.grid_found else None
         self._last_placement_matched = matched
@@ -3289,24 +3333,26 @@ class JigsawBot:
             self._refused_streak += 1
             diag.log("DECISION", f"placement refused ({self._refused_streak} in a row): cells "
                                  f"{expected & ~before:024b} now treated as filled", tag=self.diag_tag)
-            self._discard_piece(cursor_rel, "the game did not accept the placement")
+            self._discard_piece(cursor_rel, T("the game did not accept the placement"))
             self._check_hand = cursor_rel
             limit = int(self.config.get("jigsaw_max_refused_placements", 2))
             if limit > 0 and self._refused_streak >= limit:
                 self._refused_streak = 0
-                self._pause("the game refused placements on cells that read as empty — check that nothing "
-                            "covers the puzzle" + ("" if self.detector.puzzle is not None and self.detector.auto_grid()
-                                                   else ", or re-align the grid with Define Grid"))
+                self._pause(T("the game refused placements on cells that read as empty — check that nothing "
+                              "covers the puzzle")
+                            if self.detector.puzzle is not None and self.detector.auto_grid() else
+                            T("the game refused placements on cells that read as empty — check that nothing "
+                              "covers the puzzle, or re-align the grid with Define Grid"))
             return False
         # No piece in hand and no change on the board: the piece went somewhere
         # the detector cannot see. Repeatedly => the grid is probably misaligned.
         self._unverified_streak += 1
         if self._unverified_streak >= 3:
             self._unverified_streak = 0
-            self._pause("placed pieces do not show up on the board — "
-                        + ("check that nothing covers the puzzle window"
-                           if self.detector.puzzle is not None and self.detector.auto_grid()
-                           else "re-align the grid with Define Grid"))
+            self._pause(T("placed pieces do not show up on the board — check that nothing covers the puzzle "
+                          "window")
+                        if self.detector.puzzle is not None and self.detector.auto_grid() else
+                        T("placed pieces do not show up on the board — re-align the grid with Define Grid"))
         return False
 
     _SHIFT_CONFIRMATIONS = 2   # same shifted landing in a row before the aim is corrected
@@ -3389,11 +3435,14 @@ class JigsawBot:
         if new == (0, 0):
             diag.log("DECISION", f"aim correction {old} for {size[0]}x{size[1]} pieces dropped: they land where "
                                  f"aimed on this server", tag=self.diag_tag)
-            self._status(f"Pieces of size {size[0]}x{size[1]} land where aimed on this server; aim correction dropped")
+            self._status(T("Pieces of size {size}x{size2} land where aimed on this server; aim "
+                           "correction dropped",
+                           size=size[0], size2=size[1]))
             return
         diag.log("DECISION", f"aim for {size[0]}x{size[1]} pieces corrected by {new} cells: this client "
                              f"places them shifted", tag=self.diag_tag)
-        self._status(f"Pieces of size {size[0]}x{size[1]} land shifted on this client; correcting the aim")
+        self._status(T("Pieces of size {size}x{size2} land shifted on this client; correcting the aim",
+                       size=size[0], size2=size[1]))
 
     def _grip_retry(self, grid: Optional[JigsawGridResult], before: int, expected: int,
                     decision: JigsawActionResult, cursor_rel: Optional[Tuple[int, int]]) -> Optional[bool]:
@@ -3432,8 +3481,8 @@ class JigsawBot:
         diag.log("DECISION", f"{size[0]}x{size[1]} piece refused at column {min_col}: gripped by column "
                              f"{other} instead of {grip} it would have gone onto a filled cell; placing it "
                              f"again with that grip at {point}", tag=self.diag_tag)
-        self._status("The piece did not fit; trying the other way this game holds it")
-        if not self._place_click(point, "Place jigsaw piece (other grip)", cursor_rel):
+        self._status(T("The piece did not fit; trying the other way this game holds it"))
+        if not self._place_click(point, T("Place jigsaw piece (other grip)"), cursor_rel):
             return None
         timeout = float(self.config.get("jigsaw_place_verify_timeout", 1.0))
         now, matched = self._await_board(expected, timeout)
@@ -3443,7 +3492,9 @@ class JigsawBot:
             self._set_landing_correction(size, new)
             diag.log("DECISION", f"{size[0]}x{size[1]} piece landed with the other grip: aim corrected by "
                                  f"{new} cells from now on", tag=self.diag_tag)
-            self._status(f"Pieces of size {size[0]}x{size[1]} are held differently on this client; aim corrected")
+            self._status(T("Pieces of size {size}x{size2} are held differently on this client; aim "
+                           "corrected",
+                           size=size[0], size2=size[1]))
             self._note_exact_landing(before, expected)
             self._unverified_streak = 0
             self._refused_streak = 0
@@ -3476,8 +3527,8 @@ class JigsawBot:
             return None
         diag.log("DECISION", f"{size[0]}x{size[1]} piece refused with the aim corrected by {old}: placing it "
                              f"again with the plain aim at {point}", tag=self.diag_tag)
-        self._status("The piece did not fit; trying the plain aim (the saved one may be from another server)")
-        if not self._place_click(point, "Place jigsaw piece (plain aim)", cursor_rel):
+        self._status(T("The piece did not fit; trying the plain aim (the saved one may be from another server)"))
+        if not self._place_click(point, T("Place jigsaw piece (plain aim)"), cursor_rel):
             return None
         timeout = float(self.config.get("jigsaw_place_verify_timeout", 1.0))
         now, matched = self._await_board(expected, timeout)
@@ -3487,7 +3538,9 @@ class JigsawBot:
             self._set_landing_correction(size, None)
             diag.log("DECISION", f"{size[0]}x{size[1]} piece landed with the plain aim: correction {old} "
                                  f"dropped", tag=self.diag_tag)
-            self._status(f"Pieces of size {size[0]}x{size[1]} land where aimed on this server; aim correction dropped")
+            self._status(T("Pieces of size {size}x{size2} land where aimed on this server; aim "
+                           "correction dropped",
+                           size=size[0], size2=size[1]))
             self._note_exact_landing(before, expected)
             self._unverified_streak = 0
             self._refused_streak = 0
@@ -3515,7 +3568,7 @@ class JigsawBot:
         diag.log("DECISION", f"placement refused with a filled cell in the piece's bounding box "
                              f"({self._refused_streak} refused in a row): this client wants the whole box "
                              f"free; playing the held piece again with that rule", tag=self.diag_tag)
-        self._status("This game client only takes a piece whose whole box is free; adjusting")
+        self._status(T("This game client only takes a piece whose whole box is free; adjusting"))
         self._check_hand = cursor_rel
         return True
 
@@ -3678,7 +3731,7 @@ class JigsawBot:
         offset_x = int(self.config.get("jigsaw_result_confirm_x_offset", 15))
         poll_interval = float(self.config.get("jigsaw_completion_poll_interval", 0.10))
 
-        self._status("Board complete; waiting for the result dialog")
+        self._status(T("Board complete; waiting for the result dialog"))
         if DEBUG_PRINTS or diag.ENABLED:
             self._dbg(f"[JigsawBot W{self.bot_id + 1}] _handle_completed_board: polling up to {total_budget}s")
         self._debug_update("board_complete", f"polling up to {total_budget:.1f}s for result")
@@ -3783,7 +3836,7 @@ class JigsawBot:
                         self._dbg(f"[JigsawBot W{self.bot_id + 1}] clicking result confirm at {target}")
                     self._debug_update("result_confirm", f"click={target}", decision_target=target)
                     self._remember_result_look(target)
-                    if not self._click_window_point(target, "Confirm jigsaw result", park_at=self._parked_point(),
+                    if not self._click_window_point(target, T("Confirm jigsaw result"), park_at=self._parked_point(),
                                                     guard=lambda: not self._on_foreign_yes(target)):
                         time.sleep(poll_interval)
                         continue
@@ -3810,7 +3863,7 @@ class JigsawBot:
 
         if DEBUG_PRINTS or diag.ENABLED:
             self._dbg(f"[JigsawBot W{self.bot_id + 1}] result dialog not seen within {total_budget}s")
-        self._status("Jigsaw result dialog not seen — nothing clicked")
+        self._status(T("Jigsaw result dialog not seen — nothing clicked"))
         return False
 
     # Positions and facts found on screen once and kept: they do not move
@@ -3852,13 +3905,18 @@ class JigsawBot:
     _CORRECTION_KEY = "jigsaw_landing_correction"
     _correction_lock = threading.Lock()
     # Sizes whose aim (_grip_retry) a landing away from the edges proved in
-    # this run: shared by the windows (one server), never saved (the next
-    # run may be on another server).
-    _grip_proven_run: set = set()
-
+    # this window, never saved (the next run may be on another server). Per
+    # window, not shared like the corrections: windows on two servers that
+    # grip differently each find their own grip (real-client rig 2026-12-07:
+    # proven by a reference-grip window, a top-left-grip window no longer
+    # tried the other grip and discarded its Z). It costs at most one extra
+    # placement click per window and size on a single server.
     @property
     def _grip_proven(self) -> set:
-        return JigsawBot._grip_proven_run
+        proven = self.__dict__.get("_grip_proven_own")
+        if proven is None:
+            proven = self.__dict__["_grip_proven_own"] = set()
+        return proven
 
     @property
     def _landing_correction(self) -> Dict[Tuple[int, int], Tuple[int, int]]:
@@ -3888,7 +3946,7 @@ class JigsawBot:
                 table.pop(size, None)
             else:
                 table[size] = (int(value[0]), int(value[1]))
-            JigsawBot._grip_proven_run.discard(size)    # proven for the old aim, not this one
+            self._grip_proven.discard(size)    # proven for the old aim, not this one
             self._learn_setting(self._CORRECTION_KEY,
                                 {f"{w}x{h}": [dc, dr] for (w, h), (dc, dr) in sorted(table.items())})
 
@@ -3897,7 +3955,6 @@ class JigsawBot:
         """A new run starts from the saved settings (the GUI passes them)."""
         with cls._learned_lock:
             cls._learned_settings.clear()
-        cls._grip_proven_run = set()
         with JigsawBot._pace_lock:
             JigsawBot._careful_left = 0    # each run starts with the quick clicks
             JigsawBot._quick_since_loss = None
@@ -4061,7 +4118,7 @@ class JigsawBot:
         if self.running:
             diag.log("DECISION", f"result dialog still up after the OK click at {point}: clicking again",
                      tag=self.diag_tag)
-            self._click_window_point(point, "Confirm jigsaw result (again)", park_at=self._parked_point(),
+            self._click_window_point(point, T("Confirm jigsaw result (again)"), park_at=self._parked_point(),
                                      guard=lambda: not self._on_foreign_yes(point) and self._looks_like_result(point))
         return True
 
@@ -4079,7 +4136,7 @@ class JigsawBot:
         if self.running:
             diag.log("DECISION", f"result dialog still up after the OK click at {point}: clicking again",
                      tag=self.diag_tag)
-            self._click_window_point(point, "Confirm jigsaw result (again)", park_at=self._parked_point(),
+            self._click_window_point(point, T("Confirm jigsaw result (again)"), park_at=self._parked_point(),
                                      guard=lambda: not self._on_foreign_yes(point) and self._looks_like_result(point))
 
     def _result_dialog_left_open(self) -> Optional[Tuple[int, int]]:
@@ -4129,8 +4186,8 @@ class JigsawBot:
         the piece, and the result follows."""
         diag.log("DECISION", "the last piece's place dialog is open during the result wait: confirming it",
                  tag=self.diag_tag)
-        self._status("The placement dialog is still open; confirming it")
-        if self._click_window_point(self.confirm_button_pos, "Confirm placement (late dialog)",
+        self._status(T("The placement dialog is still open; confirming it"))
+        if self._click_window_point(self.confirm_button_pos, T("Confirm placement (late dialog)"),
                                     park_at=self._parked_point(), guard=lambda: self._own_dialog("place")):
             if self._place_dialog is not True:
                 self._place_dialog = True
@@ -4233,7 +4290,8 @@ class JigsawBot:
         """Open a crate, confirm it, and park the cursor with one foreground lock hold."""
         self._asked = ("crate", time.perf_counter())
         self._left_open_place = None
-        self._status(f"Open {section} jigsaw crate at ({crate_point[0]}, {crate_point[1]})")
+        self._status(T("Open {section} jigsaw crate at ({crate_point}, {crate_point2})",
+                       section=section, crate_point=crate_point[0], crate_point2=crate_point[1]))
         if self.confirm_button_pos is None:
             return self._current_cursor_relative()
 
@@ -4267,7 +4325,7 @@ class JigsawBot:
             self._press(hovered=True)
 
             def click_crate_again():
-                self._status("The crate did not open; clicking it again")
+                self._status(T("The crate did not open; clicking it again"))
                 if self._focus():
                     self._glide_to(crate_x, crate_y)
                     self._press(switched=self._switched)
@@ -4287,10 +4345,10 @@ class JigsawBot:
                 if baseline is None:
                     diag.log("DECISION", "open crate: confirm area unreadable -> confirm not clicked",
                              tag=self.diag_tag)
-                    self._status("Could not read the Confirm area after clicking the crate; not clicking Confirm")
+                    self._status(T("Could not read the Confirm area after clicking the crate; not clicking Confirm"))
                 else:
                     diag.log("DECISION", "open crate: no dialog seen -> confirm not clicked", tag=self.diag_tag)
-                    self._status("No dialog appeared after clicking the crate; not clicking Confirm")
+                    self._status(T("No dialog appeared after clicking the crate; not clicking Confirm"))
                 self.human.move_to(parked_x, parked_y)
                 return parked
             self._glide_to(confirm_x, confirm_y)
@@ -4406,7 +4464,7 @@ class JigsawBot:
                              f"last) -> careful click timing for the next {self.CAREFUL_CLICKS} clicks",
                  tag=self.diag_tag)
         if first:
-            self._status("Quick clicks were not taken; clicking more slowly for a while")
+            self._status(T("Quick clicks were not taken; clicking more slowly for a while"))
 
     def _press(self, button: str = "left", switched: bool = False, hovered: bool = False) -> None:
         """Clicks where the cursor was just taken (input_lock held, window in
@@ -4446,7 +4504,7 @@ class JigsawBot:
             now = time.perf_counter()
             if now - self._last_focus_log >= 5.0:
                 self._last_focus_log = now
-                self._status("Could not bring the game window to the front — input skipped")
+                self._status(T("Could not bring the game window to the front — input skipped"))
             return False
         return True
 
@@ -4470,7 +4528,8 @@ class JigsawBot:
         called with the cursor resting on the point, right before the press."""
         if DEBUG_PRINTS or diag.ENABLED:
             self._dbg(f"[JigsawBot W{self.bot_id + 1}] _click_window_point: {description} rel={point} dry_run={self.dry_run}")
-        self._status(f"{description} at ({point[0]}, {point[1]})")
+        self._status(T("{description} at ({point}, {point2})",
+                       description=description, point=point[0], point2=point[1]))
         self._last_click_sent = False
         if self.dry_run:
             return False
@@ -4581,7 +4640,7 @@ class JigsawBot:
         except Exception as e:
             if DEBUG_PRINTS or diag.ENABLED:
                 self._dbg(f"[JigsawBot W{self.bot_id + 1}] _activate_window_for_jigsaw ERROR: {e}")
-            self._status(f"Could not activate jigsaw window: {e}")
+            self._status(T("Could not activate jigsaw window: {e}", e=e))
 
     def _current_cursor_relative(self) -> Optional[Tuple[int, int]]:
         pos = self._cursor_position()
@@ -4666,10 +4725,18 @@ class JigsawBot:
                     self._dbg(f"Invalid jigsaw special mask {piece_id}: {e}")
         return pieces
 
+    def _report_problem(self, text: str) -> None:
+        if self.on_problem is not None:
+            try:
+                self.on_problem(text)
+            except Exception:
+                diag.exc(tag=self.diag_tag)
+
     def _pause(self, reason: str) -> None:
-        self._status(f"Jigsaw paused: {reason} (F5 or Resume to continue)")
+        self._status(T("Jigsaw paused: {reason} (F5 or Resume to continue)", reason=reason))
         self._debug_update("paused", reason)
         self.paused = True
+        self._report_problem(T("Jigsaw paused: {reason}", reason=reason))
         if self.on_pause_change is not None:
             try:
                 self.on_pause_change(self.bot_id, True)
@@ -4721,7 +4788,7 @@ class JigsawBot:
         if diag.ENABLED:
             diag.log("STAT", message, tag=self.diag_tag, depth=1)
         if self.on_status_update:
-            self.on_status_update(f"[W{self.bot_id + 1}] {message}")
+            self.on_status_update(prefixed(f"[W{self.bot_id + 1}] ", message))
 
     def _dbg(self, message: str) -> None:
         """A decision trace line: diagnostic log (release builds too) and

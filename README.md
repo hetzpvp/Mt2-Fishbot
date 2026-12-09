@@ -1,11 +1,11 @@
-# MT2 Fishing Bot — v2.0.8
+# MT2 Fishing Bot — v2.1.0
 
 Free fishing-minigame bot for Metin2. No subscriptions, no licenses.
 **Built for educational and learning purposes only.**
 
-[Video tutorial](https://www.youtube.com/watch?v=kiR8BjUvBd8) · [Download v2.0.8](https://github.com/hetzpvp/Mt2-Fishbot/releases/latest) · [Discord server support](https://discord.gg/vZaHCRFqW7)
+[Video tutorial](https://www.youtube.com/watch?v=kiR8BjUvBd8) · [Download v2.1.0](https://github.com/hetzpvp/Mt2-Fishbot/releases/latest) · [Discord server support](https://discord.gg/vZaHCRFqW7)
 
-**Download v2.0.8:** [Windows .exe](https://github.com/hetzpvp/Mt2-Fishbot/releases/download/Mt2-Fishbot-v2.0.8/Fishing-Puzzle-Player-v2.0.8-windows.exe) · [Linux binary](https://github.com/hetzpvp/Mt2-Fishbot/releases/download/Mt2-Fishbot-v2.0.8/Fishing-Puzzle-Player-v2.0.8-linux.tar.gz) · [VirusTotal scan](https://www.virustotal.com/gui/file/37fbb861b5053b66ff622face1f13a9a67a6d86b44b4c11b264a64a000e9c0d5) · [All releases](https://github.com/hetzpvp/Mt2-Fishbot/releases)
+**Download v2.1.0:** [Windows .exe](https://github.com/hetzpvp/Mt2-Fishbot/releases/download/Mt2-Fishbot-v2.1.0/Fishing-Puzzle-Player-v2.1.0-windows.exe) · [Linux binary](https://github.com/hetzpvp/Mt2-Fishbot/releases/download/Mt2-Fishbot-v2.1.0/Fishing-Puzzle-Player-v2.1.0-linux.tar.gz) · [VirusTotal scan](https://www.virustotal.com/gui/file/6526cce0b8c85a9f7a9ae0ba9d9838cb59cb624e2fb826bcf79abaf5a835ff02) · [All releases](https://github.com/hetzpvp/Mt2-Fishbot/releases)
 
 ![GUI](docs/gui_demo.png)
 
@@ -27,6 +27,8 @@ Free fishing-minigame bot for Metin2. No subscriptions, no licenses.
 - Up to 8 bait hotkeys (1–4, F1–F4), quick skip (horse or armor), adjustable timings, human-like clicking
 - Adapts to re-skinned minigames, saves and loads profiles
 - **F5** pauses and resumes every bot, with a short chime you hear while the game is in front
+- Pauses every bot when you use the mouse for about 2 seconds (a bump is ignored), and no click ever lands where your cursor is; a sound and a tray notification when a bot stops or pauses on a problem
+- In 10 languages: English, Português, Español, Türkçe, Italiano, Nederlands, Deutsch, Français, Română, Polski (**Settings → Language**; the diagnostic log stays in English)
 - Runs on Windows, and on Linux with the game under Wine ([docs/LINUX.md](docs/LINUX.md))
 - Optional **Disguise in Task Manager** (Settings → Detection bypass): a new random, ordinary name at every start (see below)
 
@@ -49,6 +51,9 @@ Quick skip needs a horse (Horse mode), or a spare armor in the inventory with it
 | Jigsaw pauses: "puzzle window not found in this game window" | Open the Fish Puzzle window in that client, away from the middle of the screen, with nothing over it, then press F5. If your server's puzzle looks different and it is still not found, press **Define Grid** (JIGSAW tab) and lay the ghost grid on the 24 cells |
 | Jigsaw won't start or pauses: "the Confirm point lies on the puzzle grid" | The game opens its confirm dialog in the middle of the screen. Move the puzzle window away from the centre (top left works), then Set Confirm (JIGSAW tab) again — see **Guide → Jigsaw: window placement** |
 | Pages stop switching | Re-set the page positions after changing resolution |
+| Won't start: "this game runs as administrator and the bot does not" | Windows blocks input from a normal program to an elevated game. Close the bot and start it as administrator (right-click → Run as administrator) |
+| Every bot paused: "You moved the mouse" | The bots pause when you use the mouse for about 2 seconds, so no click goes astray (a short bump is ignored). Press F5 to resume, or turn off **Settings → Pause everything when I move the mouse** |
+| Stops with "the view around the character has changed" | The character was moved away from the water (a click on the ground, a teleport, a monster) or a window covers the view. Put the character back at the water and start again; no bait was written off |
 | Stops with "Game screen lost" | The inventory vanished while no fish bit (disconnect, death, login screen). Log back in, open the inventory, start again |
 
 The game window can sit in the background but must not be minimized.
@@ -76,6 +81,7 @@ It contains what the bot did, what it saw (screenshots of the game window only, 
 
 ## Version history
 
+- **2.1.0** — Translated into 10 languages, alerts when a bot stops on a problem, pauses when you move the mouse, safer bait counting, lighter jigsaw solver
 - **2.0.8** — Fishing and jigsaw never answer invites mid-action, jigsaw waits for late pieces and answers the game's own questions, slow-PC and blinking-icon fixes
 - **2.0.7** — Jigsaw places the blue line and red Z on more servers and never answers invites, classic fishing ignores emotes and chat lines and sees bites at any zoom and on snow, display scaling and HDR fixes
 - **2.0.6** — Classic fishing sees the bite on more servers (bite bubble found by its shape), fewer false bites, tab and pause fixes, jigsaw aim learning

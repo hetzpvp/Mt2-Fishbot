@@ -276,6 +276,34 @@ class KeyTests(unittest.TestCase):
             self.assertEqual(game_key("1"), "1")
         self.assertEqual(game_key("space"), fishing_bot_module.Key.space)
 
+    def test_letters_go_out_as_virtual_keys_on_windows(self):
+        # A letter the active layout does not have (Cyrillic, Greek) went out
+        # as a Unicode packet: the mount key and a letter cast key did nothing
+        fake = types.SimpleNamespace(KeyCode=types.SimpleNamespace(from_vk=lambda vk: ("vk", vk)))
+        with mock.patch.object(fishing_bot_module, "keyboard", fake), \
+                mock.patch.object(fishing_bot_module.sys, "platform", "win32"):
+            self.assertEqual(game_key("g"), ("vk", 0x47))
+            self.assertEqual(game_key("Z"), ("vk", 0x5A))
+        with mock.patch.object(fishing_bot_module.sys, "platform", "linux"):
+            self.assertEqual(game_key("g"), "g")
+
+    def test_the_mount_key_goes_through_game_key(self):
+        fake = types.SimpleNamespace(KeyCode=types.SimpleNamespace(from_vk=lambda vk: ("vk", vk)))
+        bot = FishingBot.__new__(FishingBot)
+        sent = []
+        bot.running, bot.paused, bot.bot_id, bot.diag_tag = True, False, 0, "W1"
+        bot.keyboard_controller = object()
+        bot._t_key_set = bot._t_key_hold = 0.0
+        bot._focus = lambda force=False: True
+        bot.human = types.SimpleNamespace(sleep=lambda s: None,
+                                          key_press=lambda k: sent.append(("press", k)) or True,
+                                          key_release=lambda k: sent.append(("release", k)))
+        with mock.patch.object(fishing_bot_module, "keyboard", fake), \
+                mock.patch.object(fishing_bot_module.sys, "platform", "win32"):
+            self.assertTrue(bot._press_ctrl_key_locked("g"))
+        self.assertIn(("press", ("vk", 0x47)), sent)
+        self.assertIn(("release", ("vk", 0x47)), sent)
+
     def test_key_is_released_when_the_hold_is_interrupted(self):
         from humanize import Humanizer
         events = []

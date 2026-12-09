@@ -74,22 +74,30 @@ from utils import (get_resource_path, input_lock, is_bait_fish, item_display_nam
 def game_key(name: str):
     """The key to send for a configured key name ('1', 'F2', 'space', ...).
 
-    On Windows a top-row digit goes out as its virtual key: pynput sends a
-    character that needs Shift on the active layout (AZERTY, Czech, ...) as
-    a Unicode packet instead of the key, and the game then selects nothing."""
+    On Windows a top-row digit or a letter goes out as its virtual key:
+    pynput sends a character the active layout cannot type without Shift
+    (digits on AZERTY, Czech, ...) or not at all (Latin letters on Russian,
+    Greek, Arabic, ...) as a Unicode packet instead of the key, and the game
+    then does nothing. The virtual key of a letter is its capital (0x41 'A'),
+    the same physical key on every Latin layout and the one the game binds."""
     name = str(name)
     named = {'space': Key.space, 'f1': Key.f1, 'f2': Key.f2, 'f3': Key.f3, 'f4': Key.f4,
              'f5': Key.f5}.get(name.lower()) if len(name) > 1 else None
     if named is not None:
         return named
-    if sys.platform == 'win32' and len(name) == 1 and name.isdigit() and keyboard is not None:
-        return keyboard.KeyCode.from_vk(0x30 + int(name))
+    if sys.platform == 'win32' and len(name) == 1 and keyboard is not None:
+        if name.isdigit():
+            return keyboard.KeyCode.from_vk(0x30 + int(name))
+        if 'a' <= name.lower() <= 'z':
+            return keyboard.KeyCode.from_vk(ord(name.upper()))
     return name
 from window_manager import WindowManager, GameRegion
 from fish_detector import FishDetector, DetectionProfile, WindowLearner, abs_diff_max
 from fish_detector import RING_RED, RING_WHITE, ring_color
 from bite_bubble import AppearWatch, StillShape, find_bite_bubble, other_emote
+import humanize
 from humanize import Humanizer
+from i18n import N_, T, prefixed
 from input_backend import create_keyboard_controller, create_mouse_backend
 import screen_capture
 from screen_capture import WindowCapture, frame_usable
@@ -142,7 +150,7 @@ class RecastWaitTuner:
             shorter = max(self.MIN_WAIT, self.wait * self.STEP)
             if shorter > self.wait - 0.05:
                 self.settled = True
-                return f"Wait before next cast settled at {self.wait:.1f}s"
+                return T("Wait before next cast settled at {wait:.1f}s", wait=self.wait)
             self.wait = shorter
             return None
 
@@ -151,12 +159,12 @@ class RecastWaitTuner:
             # The probe failed: this wait is too short.
             self.wait = self.good
             self.settled = True
-            return f"Wait before next cast settled at {self.wait:.1f}s"
+            return T("Wait before next cast settled at {wait:.1f}s", wait=self.wait)
         self._misses += 1
         if self._misses >= 2 and self.wait < self.ceiling:
             self._misses = 0
             self.wait = self.good = min(self.ceiling, self.wait / self.STEP)
-            return f"Casts keep failing — wait before next cast raised to {self.wait:.1f}s"
+            return T("Casts keep failing — wait before next cast raised to {wait:.1f}s", wait=self.wait)
         return None
 
 
@@ -222,6 +230,10 @@ class FishingBot:
     STOP_CATCH_NOT_RECOGNIZED = "catch_not_recognized"   # catches land but none was ever recognized
     STOP_CURSOR_ITEM = "cursor_item"           # a failed drop may have left an item on the (shared) cursor
     STOP_QUEST_DIALOG = "quest_dialog"         # a quest dialog (Golden Tuna) the bot could not answer
+    STOP_INPUT_BLOCKED = "input_blocked"       # Windows drops our input: the game runs as administrator
+    STOP_NOT_THE_BAIT = "not_the_bait"         # misses on two bait keys in a row: something else stops the casts
+    STOP_CHARACTER_MOVED = "character_moved"   # misses and the view around the character changed
+    STOP_HELD_ITEM = "held_item"               # an item was on the cursor at the start or the resume
 
     # Set (window number, item name) when a drop failed and the item could
     # not be put back: it may still be on the cursor, which every window
@@ -502,6 +514,15 @@ class FishingBot:
         self._no_fish_games = 0           # games in a row in which no fish was seen
         self._no_fish_warned = False
         self._bite_ever_seen = False      # a minigame (or classic bite) was seen this session
+        # Misses are blamed on the bait only when nothing else explains them
+        # (see _on_missed_bite): the world around the character at the last
+        # bite, whether a bite came since the last bait key was written off,
+        # and the keys written off with bait still counted on them.
+        self._scene_at_bite = None        # small gray picture of the window at the last bite
+        self._cast_frame = None           # the window just before the current cast (minigame mode)
+        self._bite_since_write_off = True
+        self._written_off_keys = []       # (key index, bait still counted on it) to try again at the end
+        self._retrying_keys = False       # trying such a key again: the keys after it are used up
         self._focus_fail_since = None     # first of the casts in a row that could not be sent
         self._mount_toggled = False       # classic: the bot pressed CTRL+G after the last miss
         # A horse quick skip was sent and no minigame came since: a lost
@@ -544,6 +565,8 @@ class FishingBot:
         self.human.diag_tag = self.diag_tag
         self.human.window_rect = getattr(window_manager, "get_window_rect", None)
         self.human.key_gate = lambda: self.running     # a stopped bot sends no new key
+        self.human.cover_check = getattr(window_manager, "covering_window", None)
+        self.human.on_covered = self._click_covered
         
         # Inventory strip. Its rectangle comes from the configured page tabs
         # (see _inventory_rect); these two describe the strip used when no
@@ -654,7 +677,11 @@ class FishingBot:
         if cb:
             if diag.ENABLED:
                 diag.log("STAT", f"[W{self.bot_id+1}] {message}", tag=self.diag_tag, depth=1)
-            cb(f"[W{self.bot_id+1}] {message}")
+            cb(self._w(message))
+
+    def _w(self, message) -> str:
+        """``message`` behind this window's "[W1] " tag, still translatable."""
+        return prefixed(f"[W{self.bot_id+1}] ", message)
 
     def _set_stop_reason(self, reason: str):
         """Records the first reason this bot stopped."""
@@ -697,9 +724,10 @@ class FishingBot:
             if window != self.bot_id + 1:
                 self._stop_bot(
                     self.STOP_CURSOR_ITEM,
-                    f"[W{self.bot_id+1}] W{window} could not put {item} back after a failed drop — it may "
-                    f"still be on the cursor. Stopping bot so no click drops it. Put it back by hand, then "
-                    f"start again.")
+                    self._w(T("W{window} could not put {item} back after a failed drop — it may still "
+                              "be on the cursor. Stopping bot so no click drops it. Put it back by "
+                              "hand, then start again.",
+                              w=self.bot_id+1, window=window, item=item)))
             return False
         ok = self.window_manager.activate_window(force_activate=True) if force \
             else self.window_manager.activate_window()
@@ -710,8 +738,37 @@ class FishingBot:
             now = time.perf_counter()
             if now - self._last_focus_log >= self._FOCUS_LOG_GAP:
                 self._last_focus_log = now
-                self._log("Could not bring the game window to the front — input skipped")
+                self._log(T("Could not bring the game window to the front — input skipped"))
             return False
+        return True
+
+    _COVERED_LOG_GAP = 10.0
+
+    def _click_covered(self, title: str) -> None:
+        """Humanizer: a click was not sent because another window (a Windows
+        notification, an overlay) covers the game at its point."""
+        now = time.perf_counter()
+        if now - getattr(self, "_last_covered_log", -1e9) >= self._COVERED_LOG_GAP:
+            self._last_covered_log = now
+            self._log(T("A window ({title}) covers the game where the bot clicks — click not sent. "
+                        "Close it, or turn off notifications while the bot runs.",
+                        title=title))
+
+    def _stop_if_input_blocked(self) -> bool:
+        """Stops before anything is sent when Windows would drop every key
+        and click to the game: it runs as administrator (often because its
+        launcher does) and the bot does not. The focus and the pictures work
+        either way, so without this the player only saw "no bite seen" or
+        "crate did not open" after minutes of casts that never arrived."""
+        if getattr(self.window_manager, "input_blocked", lambda: None)() is not True:
+            return False
+        diag.log("DECISION", "the game window runs at a higher integrity level (administrator): Windows "
+                             "drops our input", tag=self.diag_tag)
+        self._stop_bot(
+            self.STOP_INPUT_BLOCKED,
+            self._w(T("This game runs as administrator and the bot does not, so Windows blocks every "
+                      "key and click the bot sends to it. Close the bot and start it as administrator "
+                      "(right-click → Run as administrator). Not started.")))
         return True
 
     def _stop_if_window_unavailable(self) -> bool:
@@ -720,7 +777,7 @@ class FishingBot:
             return False
         self._stop_bot(
             self.STOP_WINDOW_UNAVAILABLE,
-            f"[W{self.bot_id+1}] Selected window is no longer available. Stopping bot."
+            self._w(T("Selected window is no longer available. Stopping bot."))
         )
         return True
         
@@ -749,7 +806,7 @@ class FishingBot:
             diag.log("ANALYSIS", f"item templates: assets folder {assets_path} NOT FOUND "
                                  f"(_MEIPASS={getattr(__import__('sys'), '_MEIPASS', None)})", tag=self.diag_tag)
             if self.on_status_update:
-                self.on_status_update(f"[W{self.bot_id+1}] Assets folder not found!")
+                self.on_status_update(self._w(T("Assets folder not found!")))
             return cache
 
         border = FishingBot._template_border_crop
@@ -773,14 +830,16 @@ class FishingBot:
                 except Exception as e:
                     diag.exc(tag=self.diag_tag)
                     if self.on_status_update:
-                        self.on_status_update(f"[W{self.bot_id+1}] Error loading template {f}: {e}")
+                        self.on_status_update(self._w(T("Error loading template {f}: {e}", f=f, e=e)))
         
         if diag.ENABLED:
             diag.log("ANALYSIS", f"item templates from {assets_path}: {len(cache)} loaded: "
                                  + ", ".join(f"{n} {t.shape[1]}x{t.shape[0]}" for n, (t, _, _) in sorted(cache.items())),
                      tag=self.diag_tag)
         if self.on_status_update:
-            self.on_status_update(f"[W{self.bot_id+1}] Loaded {len(cache)} item templates (grayscale, cropped {border}px)")
+            self.on_status_update(self._w(T("Loaded {n_cache} item templates (grayscale, cropped "
+                                            "{border}px)",
+                                            n_cache=len(cache), border=border)))
         return cache
     
     def _load_color_template_cache(self) -> Dict[str, tuple]:
@@ -821,7 +880,8 @@ class FishingBot:
                 continue
         
         if self.on_status_update and cache:
-            self.on_status_update(f"[W{self.bot_id+1}] Loaded {len(cache)} color templates for disambiguation")
+            self.on_status_update(self._w(T("Loaded {n_cache} color templates for disambiguation",
+                                            n_cache=len(cache))))
 
         return cache
 
@@ -855,7 +915,7 @@ class FishingBot:
         except Exception as e:
             diag.exc("loading empty_slot.jpg", tag=self.diag_tag)
             if self.on_status_update:
-                self.on_status_update(f"[W{self.bot_id+1}] Error loading empty slot template: {e}")
+                self.on_status_update(self._w(T("Error loading empty slot template: {e}", e=e)))
 
         return FishingBot._empty_slot_template
 
@@ -1107,7 +1167,10 @@ class FishingBot:
                                  + f" -> {best_match}", tag=self.diag_tag)
         
         if best_match != matched_filename and self.on_status_update:
-            self.on_status_update(f"[W{self.bot_id+1}] Color disambiguation: {matched_filename} -> {best_match} (conf: {best_confidence:.2f})")
+            self.on_status_update(self._w(T("Color disambiguation: {matched_filename} -> {best_match} "
+                                            "(conf: {best_confidence:.2f})",
+                                            matched_filename=matched_filename, best_match=best_match,
+                                            best_confidence=best_confidence)))
         
         return best_match
     
@@ -1147,8 +1210,9 @@ class FishingBot:
         names = ", ".join(peers)
         self._stop_bot(
             self.STOP_CAPTURE_OVERLAP,
-            f"[W{self.bot_id+1}] This game window overlaps {names}, and this client can only be "
-            f"read from the screen. Move the game windows apart so none covers another. Not started.")
+            self._w(T("This game window overlaps {names}, and this client can only be read from the "
+                      "screen. Move the game windows apart so none covers another. Not started.",
+                      names=names)))
         return False
 
     _EMPTY_FRAME_SHAPE = (100, 100, 3)
@@ -2141,9 +2205,11 @@ class FishingBot:
         if self._catches_recognized == 0 and self._unrecognized_in_a_row >= self._UNRECOGNIZED_LIMIT:
             self._stop_bot(
                 self.STOP_CATCH_NOT_RECOGNIZED,
-                f"[W{self.bot_id+1}] {self._unrecognized_in_a_row} catches in a row landed in the inventory but "
-                f"none was recognized, so Automatic Fish Handling does nothing on this client. Turn it off to "
-                f"fish without it, or turn on diagnostics and send the zip so the item pictures can be added.")
+                self._w(T("{unrecognized_in_a_row} catches in a row landed in the inventory but none "
+                          "was recognized, so Automatic Fish Handling does nothing on this client. "
+                          "Turn it off to fish without it, or turn on diagnostics and send the zip so "
+                          "the item pictures can be added.",
+                          unrecognized_in_a_row=self._unrecognized_in_a_row)))
 
     def _gray_window(self) -> Optional[np.ndarray]:
         try:
@@ -2154,6 +2220,49 @@ class FishingBot:
         except Exception:
             diag.exc("window grab", tag=self.diag_tag)
             return None
+
+    # The world around the character, at a quarter of the window size and
+    # blurred: players walking by and the water moving change a little of
+    # it, the character moved away from the spot (or a big game window over
+    # the view) changes most of it.
+    _SCENE_PIXEL_DIFF = 30
+    _SCENE_MOVED_SHARE = 0.40
+
+    @staticmethod
+    def _small_scene(frame: Optional[np.ndarray]) -> Optional[np.ndarray]:
+        if frame is None or frame.size == 0 or not frame_usable(frame):
+            return None
+        gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY) if frame.ndim == 3 else frame
+        h, w = gray.shape[:2]
+        if h < 8 or w < 8:
+            return None
+        small = cv2.resize(gray, (max(1, w // 4), max(1, h // 4)), interpolation=cv2.INTER_AREA)
+        return cv2.GaussianBlur(small, (5, 5), 0)
+
+    def _note_bite_scene(self, frame: Optional[np.ndarray]) -> None:
+        """A bite came: the casts work from where the character stands now,
+        and no bait key written off since then was empty by mistake."""
+        self._bite_since_write_off = True
+        scene = self._small_scene(frame)
+        if scene is not None:
+            self._scene_at_bite = scene
+
+    def _scene_moved_since_bite(self) -> Tuple[bool, str]:
+        """Is the window's world now mostly not what it was at the last bite?
+        (False, why) when it cannot be told."""
+        ref = self._scene_at_bite
+        if ref is None:
+            return False, "no picture from a bite"
+        try:
+            now = self._small_scene(self.capture_full_window())
+        except Exception:
+            diag.exc("scene check", tag=self.diag_tag)
+            return False, "no picture now"
+        if now is None or now.shape != ref.shape:
+            return False, "no comparable picture now"
+        share = float((cv2.absdiff(ref, now) > self._SCENE_PIXEL_DIFF).mean())
+        detail = f"{share:.0%} of the view changed since the last bite"
+        return share >= self._SCENE_MOVED_SHARE, detail
 
     def _window_in_the_way(self) -> Optional[tuple]:
         """A dialog (a party or guild invite, a notice) over the middle of
@@ -2190,14 +2299,15 @@ class FishingBot:
             diag.log("DECISION", f"drop failed ({hint}) with a dialog over the middle of the game at "
                                  f"{in_the_way} (an invite or a notice?): not counted "
                                  f"({self._drop_failures} in a row)", tag=self.diag_tag)
-            self._log("A window (an invite or a notice?) covers the middle of the game; the fish stays "
-                      "in the inventory")
+            self._log(T("A window (an invite or a notice?) covers the middle of the game; the fish "
+                        "stays in the inventory"))
             return
         self._drop_failures += 1
         diag.log("DECISION", f"drop failed ({hint}): {self._drop_failures} in a row", tag=self.diag_tag)
         if self._drop_failures >= self._DROP_FAILURE_LIMIT and self.running:
             self._stop_bot(self.STOP_DROP_FAILING,
-                           f"[W{self.bot_id+1}] {self._drop_failures} drops in a row failed: {hint}")
+                           self._w(T("{drop_failures} drops in a row failed: {hint}",
+                                     drop_failures=self._drop_failures, hint=hint)))
 
     _DROP_FAILURE_LIMIT = 3
 
@@ -2295,8 +2405,9 @@ class FishingBot:
             diag.log("DECISION", f"not believing 'full' ({len(expected)} were free a moment ago): "
                                  f"keeping the expected slots, doubt {self._full_doubts + 1}/2", tag=self.diag_tag)
             self._full_doubts += 1
-            self._log(f"Inventory page reads as full although {len(expected)} slots were free "
-                      f"a moment ago — is something covering it? Checking again after the next catch")
+            self._log(T("Inventory page reads as full although {n_expected} slots were free a moment "
+                        "ago — is something covering it? Checking again after the next catch",
+                        n_expected=len(expected)))
             self._empty_slot_positions = list(expected)
             return True
         self._full_doubts = 0
@@ -2318,12 +2429,12 @@ class FishingBot:
             with input_lock:
                 if not self._focus(force=True):
                     diag.log("DECISION", "held item not put back: window not in front", tag=self.diag_tag)
-                    self._log("An item may still be on the cursor — check the game window")
+                    self._log(T("An item may still be on the cursor — check the game window"))
                     return
                 back = finish()
             diag.log("DECISION", f"item held since the bite put back after the game: {back}", tag=self.diag_tag)
             if back is False:
-                self._log("Could not put the item back after the minigame, check the cursor")
+                self._log(T("Could not put the item back after the minigame, check the cursor"))
         except Exception:
             diag.exc("put back after the game", tag=self.diag_tag)
 
@@ -2404,7 +2515,7 @@ class FishingBot:
 
     # Answers on the Golden Tuna's first page, in the order the game shows
     # them in every language
-    TUNA_CHOICES = ("Let it go", "Cut it open", "Use it for bait")
+    TUNA_CHOICES = (N_("Let it go"), N_("Cut it open"), N_("Use it for bait"))
     _QUEST_RECHECK = 0.5       # s before an inventory overlay is looked at again
     _QUEST_ANSWER_WAIT = 2.5   # s for the game to answer a click on a bar
     _QUEST_CLOSE_WAIT = 1.5    # s for the black bars to slide away (about 0.4 s)
@@ -2442,7 +2553,7 @@ class FishingBot:
             return False
 
         choice = self._tuna_choice()
-        self._log(f"Golden Tuna dialog — answering '{self.TUNA_CHOICES[choice]}'")
+        self._log(T("Golden Tuna dialog — answering '{tuna_choices}'", tuna_choices=self.TUNA_CHOICES[choice]))
         diag.tally("golden tuna dialog", tag=self.diag_tag)
         if diag.ENABLED:
             diag.image("golden_tuna_dialog", frame, tag=self.diag_tag,
@@ -2481,8 +2592,9 @@ class FishingBot:
                     diag.image("quest_dialog_unknown", frame, tag=self.diag_tag, note=f"bars={dialog.bars}")
                 self._stop_bot(
                     self.STOP_QUEST_DIALOG,
-                    f"[W{self.bot_id+1}] A quest dialog with {count} answers is open — not the Golden Tuna. "
-                    f"Answer it by hand, then start again.")
+                    self._w(T("A quest dialog with {count} answers is open — not the Golden Tuna. "
+                              "Answer it by hand, then start again.",
+                              count=count)))
                 return True
             same_page = same_page + 1 if dialog.same_page(last) else 0
             if (same_page >= 2 or clicks >= self._QUEST_MAX_CLICKS
@@ -2492,8 +2604,9 @@ class FishingBot:
                                note=f"bars={dialog.bars} clicks={clicks} same_page={same_page}")
                 self._stop_bot(
                     self.STOP_QUEST_DIALOG,
-                    f"[W{self.bot_id+1}] The Golden Tuna dialog did not react to {clicks} click(s). "
-                    f"Answer it by hand, then start again.")
+                    self._w(T("The Golden Tuna dialog did not react to {clicks} click(s). Answer it by "
+                              "hand, then start again.",
+                              clicks=clicks)))
                 return True
             x, y = dialog.bar_center(index)
             with input_lock:
@@ -2520,7 +2633,7 @@ class FishingBot:
         took = time.perf_counter() - start
         diag.log("DECISION", f"quest dialog closed after {clicks} click(s) in {took:.2f}s "
                              f"(choice '{self.TUNA_CHOICES[choice]}')", tag=self.diag_tag)
-        self._log(f"Golden Tuna: '{self.TUNA_CHOICES[choice]}' done")
+        self._log(T("Golden Tuna: '{tuna_choices}' done", tuna_choices=self.TUNA_CHOICES[choice]))
         return True
 
     def _handle_put_aside(self, items: List[Tuple[str, int, int]]) -> None:
@@ -2684,7 +2797,7 @@ class FishingBot:
                     self._switch_inventory_page()
             except Exception as e:
                 diag.exc("inventory check", tag=self.diag_tag)
-                self._log(f"Inventory check failed: {e}")
+                self._log(T("Inventory check failed: {e}", e=e))
             return
 
         fish_actions = self.config.get('fish_actions', {})
@@ -2734,7 +2847,7 @@ class FishingBot:
 
             if action == 'drop' and not self.config.get('confirm_button_pos'):
                 diag.log("DECISION", "drop wanted but confirm_button_pos not set -> keep", tag=self.diag_tag)
-                self._log(f"Confirm button not configured! Keeping: {fish_name}")
+                self._log(T("Confirm button not configured! Keeping: {fish_name}", fish_name=fish_name))
                 action = 'keep'
 
             if (self._in_cast_window and action != 'keep'
@@ -2751,8 +2864,8 @@ class FishingBot:
                 # Pure bookkeeping — no input, so no lock and no focus switch.
                 self._mark_occupied(inv_x, inv_y)
                 has_space = self._page_has_space(inventory_frame, self._empty_slot_positions)
-                self._log(f"Keeping: {fish_name} "
-                          f"(ignored, {len(self._empty_slot_positions)} empty slots left)")
+                self._log(T("Keeping: {fish_name} (ignored, {n_empty_slot_positions} empty slots left)",
+                            fish_name=fish_name, n_empty_slot_positions=len(self._empty_slot_positions)))
             else:
                 self._handle_item(filename, inv_x, inv_y, action)
                 if not self.running:
@@ -2764,7 +2877,7 @@ class FishingBot:
 
         except Exception as e:
             diag.exc("handle_caught_item", tag=self.diag_tag)
-            self._log(f"Item handling failed: {e}")
+            self._log(T("Item handling failed: {e}", e=e))
 
     def _handle_item(self, filename: str, inv_x: int, inv_y: int, action: str,
                      label: str = "") -> bool:
@@ -2840,7 +2953,7 @@ class FishingBot:
                         self._mark_occupied(inv_x, inv_y)
                         return True
 
-                    self._log(f"{label}Dropping: {fish_name}")
+                    self._log(T("{label}Dropping: {fish_name}", label=label, fish_name=fish_name))
                     drop_start = time.perf_counter()
                     # A living fish is opened instead when the game allows it.
                     # Not a bait fish: the right-click would put it on the rod.
@@ -2876,7 +2989,9 @@ class FishingBot:
                         if not sure:
                             # A drop cannot be undone: an item that is only
                             # probably this fish stays where it is.
-                            self._log(f"Not sure the item is {fish_name} ({why}) — keeping it instead of dropping")
+                            self._log(T("Not sure the item is {fish_name} ({why}) — keeping it instead "
+                                        "of dropping",
+                                        fish_name=fish_name, why=why))
                             self._mark_occupied(inv_x, inv_y)
                         else:
                             # Where the item is dropped: the window center
@@ -2905,7 +3020,7 @@ class FishingBot:
             return False
         except Exception as e:
             diag.exc(f"handling {fish_name}", tag=self.diag_tag)
-            self._log(f"Error handling {fish_name}: {e}")
+            self._log(T("Error handling {fish_name}: {e}", fish_name=fish_name, e=e))
             self._mark_occupied(inv_x, inv_y)
             return True
 
@@ -2928,7 +3043,7 @@ class FishingBot:
                 if filename and self._postpone_if_bitten(filename, inv_x, inv_y, "open"):
                     return True
                 win_left, win_top, win_width, win_height = self.window_manager.get_window_rect()
-                self._log(f"{label}Opening: {fish_name}")
+                self._log(T("{label}Opening: {fish_name}", label=label, fish_name=fish_name))
                 # The slot before the click: a stack that shrank by one was
                 # opened although its slot still holds an item.
                 before = self._slot_patch(self.capture_inventory_area(), inv_x, inv_y)
@@ -2966,7 +3081,7 @@ class FishingBot:
             return True
         except Exception as e:
             diag.exc(f"opening {fish_name}", tag=self.diag_tag)
-            self._log(f"Error handling {fish_name}: {e}")
+            self._log(T("Error handling {fish_name}: {e}", fish_name=fish_name, e=e))
             self._mark_occupied(inv_x, inv_y)
             return True
 
@@ -3030,6 +3145,85 @@ class FishingBot:
     # An empty slot is static UI: with nothing held it does not change at all.
     _HELD_PIXEL_DIFF = 30
     _HELD_MIN_PIXELS = 40
+
+    # Where the start check rests the cursor in an empty slot (px below its
+    # center) and the part of the slot it reads: the rows above the cursor.
+    # A cursor the game draws itself (software cursor) reaches only right of
+    # and below its tip; a held item's icon, drawn around the cursor or
+    # beside it, also covers the rows above. Measured in the simulator:
+    # 57-78 px changed with an item held (icon centered / left of the
+    # cursor), 0 without. The threshold is the drop probe's (_HELD_MIN_PIXELS).
+    _START_PROBE_DY = 13
+    _START_PROBE_ROWS = (-15, 11)       # rows from the slot center, end excluded
+    _START_PROBE_HALF_W = 15
+
+    def _item_on_cursor(self) -> Optional[bool]:
+        """Is an item on this game's cursor (the player left one there)? An
+        empty slot is read with the cursor parked on another empty slot,
+        then with the cursor resting low in it: the game draws a held item
+        at the cursor. None when it cannot be told (fewer than two empty
+        slots on the page, the window not in front, paused)."""
+        frame = self.capture_inventory_area()
+        if frame is None or not self._last_frame_usable:
+            return None
+        slots = self._scan_empty_slots(frame)
+        if len(slots) < 2:
+            return None
+        a = slots[0]
+        b = max(slots[1:], key=lambda p: (p[0] - a[0]) ** 2 + (p[1] - a[1]) ** 2)
+        if (b[0] - a[0]) ** 2 + (b[1] - a[1]) ** 2 < 40 ** 2:
+            return None      # too close: a held icon at b would reach a
+        y1, y2 = a[1] + self._START_PROBE_ROWS[0], a[1] + self._START_PROBE_ROWS[1]
+        x1, x2 = a[0] - self._START_PROBE_HALF_W, a[0] + self._START_PROBE_HALF_W + 1
+
+        def region():
+            self.capture.invalidate()
+            f = self.capture_inventory_area()
+            if f is None or y1 < 0 or x1 < 0 or y2 > f.shape[0] or x2 > f.shape[1]:
+                return None
+            g = cv2.cvtColor(f, cv2.COLOR_BGR2GRAY) if f.ndim == 3 else f
+            return g[y1:y2, x1:x2].copy()
+
+        with input_lock:
+            if not self.running or self.paused or not self._focus(force=True):
+                return None
+            win_left, win_top, _, _ = self.window_manager.get_window_rect()
+
+            def rest(slot):
+                self.human.move_to(*self._inv_to_screen(slot[0], slot[1] + self._START_PROBE_DY,
+                                                        win_left, win_top))
+                time.sleep(0.08)
+
+            rest(b)
+            off = region()
+            rest(a)
+            on = region()
+            rest(b)           # parked off the slot it may click first
+        if off is None or on is None or off.shape != on.shape:
+            return None
+        changed = int(np.count_nonzero(cv2.absdiff(on, off) > self._HELD_PIXEL_DIFF))
+        diag.log("ANALYSIS", f"item on the cursor? empty slot {a}: {changed} px above the cursor changed with "
+                             f"the cursor in it (min {self._HELD_MIN_PIXELS})", tag=self.diag_tag)
+        return changed >= self._HELD_MIN_PIXELS
+
+    def _stop_if_item_on_cursor(self, when: str) -> bool:
+        """At the start or a resume, before the first click: an item the
+        player left on the cursor would be put wherever the bot clicks first
+        (into another item's slot, or on the ground). Stops then."""
+        try:
+            held = self._item_on_cursor()
+        except Exception:
+            diag.exc("item on cursor check", tag=self.diag_tag)
+            return False
+        if held is not True:
+            return False
+        if diag.ENABLED:
+            self._diag_negative("held_item_at_" + when, self.capture_inventory_area(), self._diag_inv_rect)
+        self._stop_bot(
+            self.STOP_HELD_ITEM,
+            self._w(T("An item seems to be on the mouse cursor in this game window. The bot's first "
+                      "click would put it somewhere. Put it back into the inventory, then start again.")))
+        return True
 
     def _held_probe_slot(self, inv_x: int, inv_y: int) -> Optional[Tuple[int, int]]:
         """An empty slot of the current page, away from the item's own, where
@@ -3250,9 +3444,10 @@ class FishingBot:
                                          f"focused to put it back: every bot stops", tag=self.diag_tag)
                     self._stop_bot(
                         self.STOP_CURSOR_ITEM,
-                        f"[W{self.bot_id+1}] Drop of {fish_name} failed ({why}) and the game window could not "
-                        f"be brought back to put it back — it may still be on the cursor. Stopping all bots. "
-                        f"Put it back by hand, then start again.")
+                        self._w(T("Drop of {fish_name} failed ({why}) and the game window could not be "
+                                  "brought back to put it back — it may still be on the cursor. "
+                                  "Stopping all bots. Put it back by hand, then start again.",
+                                  w=self.bot_id+1, fish_name=fish_name, why=why)))
                     return
             except Exception:
                 diag.exc(f"putting {fish_name} back", tag=self.diag_tag)
@@ -3261,8 +3456,9 @@ class FishingBot:
                 # of this bot would drop it wherever that lands.
                 self._stop_bot(
                     self.STOP_ERROR,
-                    f"[W{self.bot_id+1}] Drop of {fish_name} failed ({why}) and the item could not be put "
-                    f"back — it may still be on the cursor. Stopping bot.")
+                    self._w(T("Drop of {fish_name} failed ({why}) and the item could not be put back — "
+                              "it may still be on the cursor. Stopping bot.",
+                              w=self.bot_id+1, fish_name=fish_name, why=why)))
                 return
             self._mark_occupied(inv_x, inv_y)
 
@@ -3317,7 +3513,7 @@ class FishingBot:
             held = None
         if held is False:
             state["picked"] = False
-            self._log(f"{fish_name} could not be picked up — leaving it there")
+            self._log(T("{fish_name} could not be picked up — leaving it there", fish_name=fish_name))
             if diag.ENABLED:
                 self._diag_negative("drop_pickup_not_seen", self.capture_inventory_area(), self._diag_inv_rect)
             self._mark_occupied(inv_x, inv_y)
@@ -3331,13 +3527,13 @@ class FishingBot:
         covered = self._drop_place_covered(grab, ((drop_pt, base_drop), (confirm_pt, base_confirm)))
         if covered and self._in_cast_window and self._minigame_showing():
             state["bitten"] = True
-            put_back("the minigame opened")
+            put_back(T("the minigame opened"))
             return
         if covered:
             diag.log("DECISION", f"drop {fish_name}: {covered} before the ground click -> someone else's "
                                  f"dialog, item put back", tag=self.diag_tag)
-            put_back("a dialog was already open where the drop dialog shows")
-            self._drop_failed("a dialog was already open where the drop dialog shows.")
+            put_back(T("a dialog was already open where the drop dialog shows"))
+            self._drop_failed(T("a dialog was already open where the drop dialog shows."))
             return
         click_at(ground_screen, settle=False)
         self.human.move_to(*slot_screen)
@@ -3373,7 +3569,7 @@ class FishingBot:
         if not seen:
             if state["bitten"]:
                 # Not a failed drop: put back, and again before the next cast
-                put_back("the minigame opened")
+                put_back(T("the minigame opened"))
                 return
             # Also when stopped meanwhile: the item is on the cursor and
             # must not be left there for the player.
@@ -3394,8 +3590,8 @@ class FishingBot:
         if item_held(False, wait=0.3) is True:
             diag.log("DECISION", f"drop {fish_name}: a dialog showed but the item is still on the cursor -> "
                                  f"not the drop's, no Yes", tag=self.diag_tag)
-            put_back("a dialog showed, but the item was still on the cursor (someone else's dialog?)")
-            self._drop_failed("a dialog showed, but the item was still on the cursor.")
+            put_back(T("a dialog showed, but the item was still on the cursor (someone else's dialog?)"))
+            self._drop_failed(T("a dialog showed, but the item was still on the cursor."))
             return
         state["dialog"] = True
         if held:
@@ -3415,7 +3611,7 @@ class FishingBot:
                 seen = False
             if not seen:
                 if state["bitten"]:
-                    put_back("the minigame opened", dialog_up=True)
+                    put_back(T("the minigame opened"), dialog_up=True)
                     return
                 # The Drop click can be the whole dialog: the slot is empty
                 # and neither button still shows one. A dialog that is still
@@ -3431,8 +3627,8 @@ class FishingBot:
                     running = self.running
                     put_back("no confirm dialog after the drop button" if running else "bot stopped", dialog_up=True)
                     if running:
-                        self._drop_failed("nothing changed at the Confirm point after the Drop / Sell click. "
-                                          "Check Drop / Sell and Confirm.")
+                        self._drop_failed(T("nothing changed at the Confirm point after the Drop / "
+                                            "Sell click. Check Drop / Sell and Confirm."))
                     return
 
         # 4. Confirm, then check the dialog went away and the slot stayed
@@ -3474,27 +3670,28 @@ class FishingBot:
             # click on its slot, not left open for the next click to answer.
             # Another window may have had the focus since the Confirm click.
             refocus()
-            put_back("the dialog did not take the Confirm click", dialog_up=True)
-            self._drop_failed("the dialog stayed open after the Confirm click. Check Confirm.")
+            put_back(T("the dialog did not take the Confirm click"), dialog_up=True)
+            self._drop_failed(T("the dialog stayed open after the Confirm click. Check Confirm."))
             return
         if slot_has_item():
-            self._log(f"{fish_name} is still in its slot after the drop — leaving it there")
+            self._log(T("{fish_name} is still in its slot after the drop — leaving it there", fish_name=fish_name))
             if diag.ENABLED:
                 self._diag_negative("drop_failed_item_still_there", self.capture_inventory_area(),
                                     self._diag_inv_rect)
             self._mark_occupied(inv_x, inv_y)
-            self._drop_failed("the fish was still in its slot after the Confirm click. Check Confirm.")
+            self._drop_failed(T("the fish was still in its slot after the Confirm click. Check Confirm."))
         elif not finished_at_drop and not gone and base_confirm is not None and dialog_watch.still_up(
                 grab, confirm_pt, base_confirm, what=confirm_what, owner=self.bot_id):
             # The slot is empty and the dialog is still the dialog. Close it
             # so the next cast can run; an empty slot whose patch merely
             # moved (15-19, diag 20261121_200639) is a success.
             refocus()
-            self._log(f"The drop dialog for {fish_name} is still open after the confirm — check the "
-                      f"Confirm coordinate")
+            self._log(T("The drop dialog for {fish_name} is still open after the confirm — check the "
+                        "Confirm coordinate",
+                        fish_name=fish_name))
             diag.log("DECISION", "confirm dialog still up after the confirm click", tag=self.diag_tag)
-            put_back("the dialog was still open after the Confirm click", dialog_up=True)
-            self._drop_failed("the dialog was still open after the Confirm click. Check Confirm.")
+            put_back(T("the dialog was still open after the Confirm click"), dialog_up=True)
+            self._drop_failed(T("the dialog was still open after the Confirm click. Check Confirm."))
         else:
             self._drop_failures = 0
             if self._drop_start_view is not None:
@@ -3561,7 +3758,7 @@ class FishingBot:
                 lasted = time.perf_counter() - self._capture_bad_since
                 diag.log("STATE", f"capture usable again after {lasted:.1f}s", tag=self.diag_tag)
                 if self._capture_wait_logged:
-                    self._log("Game window visible again — carrying on")
+                    self._log(T("Game window visible again — carrying on"))
                 self._capture_bad_since = None
                 self._capture_wait_logged = False
         elif self._capture_bad_since is None:
@@ -3582,13 +3779,14 @@ class FishingBot:
         if outage >= self._CAPTURE_STOP_AFTER:
             self._stop_bot(
                 self.STOP_CAPTURE_UNAVAILABLE,
-                f"[W{self.bot_id+1}] The game window could not be seen for {outage:.0f} s "
-                f"(black or failed capture: minimized, covered or not rendering). Stopping bot.")
+                self._w(T("The game window could not be seen for {outage:.0f} s (black or failed "
+                          "capture: minimized, covered or not rendering). Stopping bot.",
+                          outage=outage)))
             return False
         if outage >= self._CAPTURE_WAIT_AFTER and not self._capture_wait_logged:
             self._capture_wait_logged = True
-            self._log("The game window shows nothing (black or failed capture) — waiting, "
-                      "no bait is counted. Restore or uncover the window.")
+            self._log(T("The game window shows nothing (black or failed capture) — waiting, no bait is "
+                        "counted. Restore or uncover the window."))
         return True
 
     def capture_screen(self) -> np.ndarray:
@@ -3735,7 +3933,7 @@ class FishingBot:
 
         except Exception as e:
             diag.exc("click", tag=self.diag_tag)
-            self._log(f"Click error: {e}")
+            self._log(T("Click error: {e}", e=e))
             return (True, None)
 
     def _ring_allows_click(self, frame, fish_pos, now: float, lp, ring: Optional[str] = None) -> bool:
@@ -3879,7 +4077,7 @@ class FishingBot:
             if not tuner.settled and shared is not None and shared <= tuner.ceiling:
                 tuner.wait = tuner.good = shared
                 tuner.settled = True
-                self._log(f"Wait before next cast: using {shared:.1f}s found by another window")
+                self._log(T("Wait before next cast: using {shared:.1f}s found by another window", shared=shared))
             wait = tuner.wait
         self._last_cast_wait = wait
         return wait
@@ -4126,10 +4324,18 @@ class FishingBot:
             diag.log("DECISION", "page tab could not be clicked: the old page is still showing", tag=self.diag_tag)
         return ok
 
+    # A key written off with fewer bait than this still counted on it is not
+    # tried again at the end (the count was just a little off)
+    _RETRY_KEY_MIN_LEFT = 10
+    # Misses in a row that end the retry of a key written off before
+    _RETRY_KEY_MISS_LIMIT = 2
+    _last_written_off_key: Optional[str] = None
+
     def adjust_bait_tier(self):
         """Adjusts bait counter to next lower tier when 2 consecutive failures occur."""
         thresholds = self.get_tier_thresholds()
         before = self.bait_counter
+        key_before = self.get_bait_key(before)
         
         # Find current tier and drop to next one
         for threshold in thresholds:
@@ -4139,6 +4345,30 @@ class FishingBot:
         else:
             # Already at or below lowest threshold
             self.bait_counter = 0
+        left = before - self.bait_counter   # bait still counted on the key written off
+
+        if self._retrying_keys:
+            # The key tried again is empty after all; the keys after it were
+            # used up before
+            self.bait_counter = 0
+        elif left >= self._RETRY_KEY_MIN_LEFT and key_before in self.bait_keys:
+            self._written_off_keys.append((self.bait_keys.index(key_before), left))
+        self._bite_since_write_off = False
+        self._last_written_off_key = key_before
+        if self.bait_counter <= 0 and self._written_off_keys:
+            # Every key counted empty, but some was taken for empty with
+            # bait still counted on it (a run of misses can have another
+            # cause, lag for one): each such key gets one more try before
+            # the bot reports the bait used up.
+            index, left = self._written_off_keys.pop(0)
+            bait_per_key = self.config.get("bait_quantity", 200)
+            self.bait_counter = (len(self.bait_keys) - index - 1) * bait_per_key + left
+            self._retrying_keys = True
+            diag.log("DECISION", f"all keys counted empty: trying key {self.bait_keys[index]} again ({left} bait "
+                                 f"were still counted on it when it was written off)", tag=self.diag_tag)
+            self._log(T("Trying bait key {bait_keys} again before stopping: it was counted as empty "
+                        "with about {left} bait left",
+                        bait_keys=self.bait_keys[index], left=left))
         
         self.consecutive_failures = 0
         diag.log("DECISION", f"bait tier drop: thresholds {thresholds}, counter {before} -> {self.bait_counter} "
@@ -4146,7 +4376,9 @@ class FishingBot:
                  tag=self.diag_tag)
         
         if self.on_status_update:
-            self.on_status_update(f"[W{self.bot_id+1}] No bite on this bait key — assuming it is empty. Bait adjusted to {self.bait_counter}")
+            self.on_status_update(self._w(T("No bite on this bait key — assuming it is empty. Bait "
+                                            "adjusted to {bait_counter}",
+                                            bait_counter=self.bait_counter)))
         if self.on_bait_update:
             self.on_bait_update(self.bot_id, self.bait_counter)
         if self.on_stats_update:
@@ -4183,6 +4415,7 @@ class FishingBot:
                     return False
                 held.append(Key.ctrl)
                 self.human.sleep(self._t_key_hold)
+                key = game_key(key)
                 if not self.human.key_press(key):
                     return False    # stopped: Ctrl alone is released below, the key not sent
                 held.append(key)
@@ -4205,7 +4438,7 @@ class FishingBot:
         except Exception as e:
             diag.exc(f"CTRL+{key}", tag=self.diag_tag)
             if self.on_status_update:
-                self.on_status_update(f"[W{self.bot_id+1}] Error pressing CTRL+{key}: {e}")
+                self.on_status_update(self._w(T("Error pressing CTRL+{key}: {e}", key=key, e=e)))
             return False
     
     def _queue_bait(self, filename: str, inv_x: int, inv_y: int, label: str = "") -> None:
@@ -4217,8 +4450,8 @@ class FishingBot:
         if any((p, x, y) == key for p, x, y, _ in self._bait_queue):
             return
         self._bait_queue.append(key + (filename,))
-        self._log(f"{label}Bait for a later cast: {item_display_name(filename)} "
-                  f"({len(self._bait_queue)} waiting)")
+        self._log(T("{label}Bait for a later cast: {item} ({n_bait_queue} waiting)",
+                    label=label, item=item_display_name(filename), n_bait_queue=len(self._bait_queue)))
         diag.log("DECISION", f"bait fish {filename} at page {key[0] + 1} ({inv_x},{inv_y}) queued: "
                              f"{len(self._bait_queue)} in the queue", tag=self.diag_tag)
 
@@ -4267,8 +4500,8 @@ class FishingBot:
                     self._bait_queue.pop(0)
                     self._bait_tries.pop(key, None)
                     self._ignored_positions.discard((inv_x, inv_y))
-                    self._log(f"Fishing with {item_display_name(filename)} as bait "
-                              f"({len(self._bait_queue)} more waiting)")
+                    self._log(T("Fishing with {item} as bait ({n_bait_queue} more waiting)",
+                                item=item_display_name(filename), n_bait_queue=len(self._bait_queue)))
                     diag.log("DECISION", f"bait fish {filename} at page {page + 1} ({inv_x},{inv_y}) put on "
                                          f"the rod", tag=self.diag_tag)
                     if page < home:
@@ -4279,7 +4512,7 @@ class FishingBot:
                     # rest stays. It stays first in the queue, so the next
                     # casts use it too until the slot is empty.
                     self._bait_tries.pop(key, None)
-                    self._log(f"Fishing with {item_display_name(filename)} as bait (more in the stack)")
+                    self._log(T("Fishing with {item} as bait (more in the stack)", item=item_display_name(filename)))
                     diag.log("DECISION", f"bait fish {filename} at page {page + 1} ({inv_x},{inv_y}): one "
                                          f"of the stack put on the rod, the slot stays queued", tag=self.diag_tag)
                     return filename
@@ -4290,7 +4523,7 @@ class FishingBot:
                 if self._bait_tries[key] >= self._BAIT_TRIES:
                     self._bait_queue.pop(0)
                     self._bait_tries.pop(key, None)
-                    self._log(f"{item_display_name(filename)} did not go on the rod — keeping it")
+                    self._log(T("{item} did not go on the rod — keeping it", item=item_display_name(filename)))
                 return None
             finally:
                 if page != self._current_inv_page or home != self._current_inv_page:
@@ -4318,7 +4551,7 @@ class FishingBot:
         caller does not count it as a missed bite)."""
         self._cast_error = None
         if not self.keyboard_controller:
-            self._cast_error = "no keyboard input is available"
+            self._cast_error = T("no keyboard input is available")
             return False
 
         # A bait fish set to "use" goes on the rod instead of the bait key
@@ -4358,7 +4591,7 @@ class FishingBot:
                     if not self.human.tap_key(game_key(bait_key), hold=self._cast_hold()):
                         return False
                     if self.on_status_update:
-                        self.on_status_update(f"[W{self.bot_id+1}] Pressed key {bait_key}")
+                        self.on_status_update(self._w(T("Pressed key {bait_key}", bait_key=bait_key)))
                     self.human.sleep(self._t_interkey)
                     if not self.running:
                         return False    # stopped after the bait: no cast
@@ -4366,12 +4599,12 @@ class FishingBot:
                 if not self.human.tap_key(game_key(self.config.get('cast_key', 'space')), hold=self._cast_hold()):
                     return False
                 if self.on_status_update:
-                    self.on_status_update(f"[W{self.bot_id+1}] Cast fishing line")
+                    self.on_status_update(self._w(T("Cast fishing line")))
             except Exception as e:
                 diag.exc("bait_and_cast", tag=self.diag_tag)
                 self._cast_error = str(e) or type(e).__name__
                 if self.on_status_update:
-                    self.on_status_update(f"[W{self.bot_id+1}] Error in bait_and_cast: {e}")
+                    self.on_status_update(self._w(T("Error in bait_and_cast: {e}", e=e)))
                 return False
 
         time.sleep(0.05)
@@ -4385,7 +4618,7 @@ class FishingBot:
         if quick_skip_mode == 'horse':
             # Horse mode: double press CTRL+G
             if self.on_status_update:
-                self.on_status_update(f"[W{self.bot_id+1}] Quick skip (Horse mode - CTRL+G)...")
+                self.on_status_update(self._w(T("Quick skip (Horse mode - CTRL+G)...")))
             mount_key = self.config.get('mount_key', 'g')
             # Both presses in one lock hold. Let go in between, another
             # window took the focus there in 8 of 40 quick skips (two
@@ -4429,8 +4662,8 @@ class FishingBot:
             if not second:
                 diag.log("DECISION", "quick skip: second CTRL+G not sent -> normal recast wait",
                          tag=self.diag_tag)
-                self._log("Quick skip: the second CTRL+G could not be sent — the character may still be "
-                          "on the horse")
+                self._log(T("Quick skip: the second CTRL+G could not be sent — the character may still "
+                            "be on the horse"))
                 if self._wait_before_recast():
                     self._was_paused = True
                 return
@@ -4438,7 +4671,7 @@ class FishingBot:
         else:
             # Armour mode: right-click the spare armor to swap it with the worn one
             if self.on_status_update:
-                self.on_status_update(f"[W{self.bot_id+1}] Quick skip (Armor mode - right-click)...")
+                self.on_status_update(self._w(T("Quick skip (Armor mode - right-click)...")))
             if not self._armor_quickskip() and self._wait_before_recast():
                 self._was_paused = True
             return
@@ -4453,21 +4686,49 @@ class FishingBot:
         _, _, win_w, win_h = self.window_manager.get_window_rect()
         points = inventory_layout.tab_points(self.config, win_w, win_h)
         if len(points) < 2:
-            return "here", None, "at most one page tab configured: the page never changes"
+            return "here", None, T("at most one page tab configured: the page never changes")
         try:
             page = int(self.config.get("armor_slot_page"))
         except (TypeError, ValueError):
             page = None
         if page is None or not 1 <= page <= 8:
-            return None, None, ("it is not known which inventory page the spare armor is on "
-                                "(capture Spare Armor again while the game shows that page)")
+            return None, None, T("it is not known which inventory page the spare armor is on "
+                                 "(capture Spare Armor again while the game shows that page)")
         if page == self._current_inv_page + 1:
-            return "here", page, f"the armor's page {page} is the page on screen"
+            return "here", page, T("the armor's page {page} is the page on screen", page=page)
         if page not in points:
-            return None, page, f"the tab of the armor's page {page} is not configured"
+            return None, page, T("the tab of the armor's page {page} is not configured", page=page)
         if len(points) < 3 or self._tab_check_off:
-            return None, page, "the page tabs cannot be read on this client, so the armor's page cannot be confirmed"
-        return "switch", page, f"armor on page {page}, page {self._current_inv_page + 1} on screen"
+            return None, page, T("the page tabs cannot be read on this client, so the armor's page cannot be "
+                                 "confirmed")
+        return "switch", page, T("armor on page {page}, page {shown} on screen", page=page,
+                                 shown=self._current_inv_page + 1)
+
+    def _armor_slot_problem(self) -> Optional[str]:
+        """Why the spare armor is surely not at its position any more, or
+        None. A right-click uses whatever lies there: a potion is drunk, a
+        fish opened, a bait fish put on the rod, once per cast. Only a slot
+        read as empty, or as a fish or item the bot knows, refuses; a point
+        the bot cannot read (outside the strip) is clicked as before."""
+        pos = self.config.get('armor_slot_pos')
+        if not pos:
+            return None
+        frame = self.capture_inventory_area()
+        if frame is None or not self._last_frame_usable:
+            return None
+        origin_x, origin_y = self._inventory_origin()
+        scale = self._ui_scale() or 1.0
+        inv_x = int(round((pos[0] - origin_x) / scale))
+        inv_y = int(round((pos[1] - origin_y) / scale))
+        h, w = frame.shape[:2]
+        if not (16 <= inv_x < w - 16 and 16 <= inv_y < h - 16):
+            return None
+        item = self._item_in_slot(inv_x, inv_y)
+        if item is not None:
+            return T("its slot holds {item}", item=item_display_name(item))
+        if any(abs(sx - inv_x) < 14 and abs(sy - inv_y) < 14 for sx, sy in self._scan_empty_slots(frame)):
+            return T("its slot is empty")
+        return None
 
     def _armor_tab_active(self, points, win_w: int, win_h: int, page: int) -> bool:
         """One look at the tabs: is ``page`` the active one?"""
@@ -4491,16 +4752,15 @@ class FishingBot:
         armor_pos = self.config.get('armor_slot_pos')
         if not armor_pos:
             if self.on_status_update:
-                self.on_status_update(f"[W{self.bot_id+1}] Armor slot position not set! Falling back to wait.")
+                self.on_status_update(self._w(T("Armor slot position not set! Falling back to wait.")))
             return False
         plan, page, why = self._armor_plan()
         if plan is None:
             if why != getattr(self, "_armor_refusal", None):
                 self._armor_refusal = why
-                self._log(f"Armor quick skip skipped: {why}. Waiting for the animation instead.")
+                self._log(T("Armor quick skip skipped: {why}. Waiting for the animation instead.", why=why))
             diag.log("DECISION", f"armor quick skip not sent: {why}", tag=self.diag_tag)
             return False
-        self._armor_refusal = None
         fill_pos = self.config.get(f'inv_page_{self._current_inv_page + 1}_pos')
         if plan == "switch" and not fill_pos:
             diag.log("DECISION", "armor quick skip not sent: the page being filled has no tab to come back to",
@@ -4554,7 +4814,10 @@ class FishingBot:
             switched = getattr(self.window_manager, "last_switch_time", 0.0) != switch_before
             # Another window may have had the cursor since the tab was
             # confirmed: one more look right before the click.
+            slot_problem = None
             if plan == "switch" and not self._armor_tab_active(points, win_w, win_h, page):
+                clicked = False
+            elif (slot_problem := self._armor_slot_problem()) is not None:
                 clicked = False
             else:
                 win_left, win_top, _, _ = self.window_manager.get_window_rect()
@@ -4569,9 +4832,19 @@ class FishingBot:
                     self.human.sleep(0.05)
                     self._click_page_tab(win_left + fill_pos[0], win_top + fill_pos[1])
         # ========== LOCK RELEASED ==========
-        if plan == "switch" and not clicked:
-            self._restore_fill_page()
+        if slot_problem is not None:
+            diag.log("DECISION", f"armor quick skip not sent: {slot_problem}", tag=self.diag_tag)
+            why = T("the spare armor is not at its position ({problem})", problem=slot_problem)
+            if why != getattr(self, "_armor_refusal", None):
+                self._armor_refusal = why
+                self._log(T("Armor quick skip skipped: {why}. Put it back or set Spare Armor again; "
+                            "waiting for the animation instead.",
+                            why=why))
+        if not clicked:
+            if plan == "switch":
+                self._restore_fill_page()
             return False
+        self._armor_refusal = None   # a refusal reason is told again after a click that went out
         time.sleep(np.random.uniform(0.05, 0.07))  # animation settle outside lock
         return True
 
@@ -4614,12 +4887,12 @@ class FishingBot:
                     return False
 
                 if description and self.on_status_update:
-                    self.on_status_update(f"[W{self.bot_id+1}] {description}")
+                    self.on_status_update(self._w(T("{description}", description=description)))
                 return True
             except Exception as e:
                 diag.exc(f"press_key {key}", tag=self.diag_tag)
                 if self.on_status_update:
-                    self.on_status_update(f"[W{self.bot_id+1}] Error pressing key '{key}': {e}")
+                    self.on_status_update(self._w(T("Error pressing key '{key}': {e}", key=key, e=e)))
                 return False
 
     # Classic reel: how long the reel key is retried when the window cannot
@@ -4768,7 +5041,7 @@ class FishingBot:
                     time.sleep(0.05)
                 except Exception as e:
                     diag.exc("waiting for the minigame", tag=self.diag_tag)
-                    self._log(f"Error: {e}")
+                    self._log(T("Error: {e}", e=e))
                     time.sleep(0.05)
 
             lp.set("result", "timeout" if self.running else "bot stopped")
@@ -4799,7 +5072,7 @@ class FishingBot:
                 time.sleep(self._END_CONFIRM_GAP)
         except Exception as e:
             diag.exc("panel moved check", tag=self.diag_tag)
-            self._log(f"Error: {e}")
+            self._log(T("Error: {e}", e=e))
         finally:
             self._pending_bounds = None
         return False
@@ -4942,7 +5215,7 @@ class FishingBot:
             self.detector.set_profile(profile)
             self._games_without_fish = 0
             self._fish_ever_seen = False
-            self._log(f"Adapted to this client's minigame colors (profile '{profile.name}')")
+            self._log(T("Adapted to this client's minigame colors (profile '{name}')", name=profile.name))
             diag.image("adapted_profile", frame, tag=self.diag_tag,
                        note=f"profile {profile.to_dict() if hasattr(profile, 'to_dict') else profile}")
             if self._reference_frame is not None:
@@ -4965,7 +5238,8 @@ class FishingBot:
         self.region_auto_calibrated = True
         self.detector.calibrate(pixels)
         self._update_region_cache()
-        self._log(f"{'Re-calibrated' if moved else 'Auto-calibrated'} region: {w}x{h} at ({x},{y})")
+        self._log(T("Re-calibrated region: {w}x{h} at ({x},{y})", w=w, h=h, x=x, y=y) if moved else
+                  T("Auto-calibrated region: {w}x{h} at ({x},{y})", w=w, h=h, x=x, y=y))
         if diag.ENABLED:
             diag.log("STATE", f"calibrated: region={self.region} circle center={self._circle_center} "
                               f"r={self._circle_radius_sq ** 0.5:.0f} profile={self.detector.profile.name} "
@@ -5108,13 +5382,14 @@ class FishingBot:
             known = [k for k in FishingBot._known_profiles if k is not profile]
             FishingBot._known_profiles = [profile] + known[:self._MAX_KNOWN_PROFILES - 1]
         where = f", circle r={profile.circle_radius} at {profile.circle_center}" if profile.circle_center else ""
-        self._log(f"Learned this client's minigame: fish HSV {profile.fish_lower} - {profile.fish_upper}{where}")
+        self._log(T("Learned this client's minigame: fish HSV {fish_lower} - {fish_upper}{where}",
+                    fish_lower=profile.fish_lower, fish_upper=profile.fish_upper, where=where))
         if self.on_profile_learned:
             try:
                 self.on_profile_learned(profile.to_dict())
             except Exception as e:
                 diag.exc(tag=self.diag_tag)
-                self._log(f"Could not save learned profile: {e}")
+                self._log(T("Could not save learned profile: {e}", e=e))
 
     def _forget_look(self, profile: DetectionProfile, why: str) -> None:
         """Drops a look that is not the minigame's from the ones tried, and
@@ -5133,7 +5408,7 @@ class FishingBot:
                 except Exception:
                     diag.exc(tag=self.diag_tag)
         diag.log("DECISION", f"look {profile.to_dict()} dropped: {why}", tag=self.diag_tag)
-        self._log(f"Saved minigame colors {why} — dropped")
+        self._log(T("Saved minigame colors {why} — dropped", why=why))
 
     def _discard_learned_profile(self, why: str = "found no fish in 2 games"):
         """Drops a learned profile that does not work (bad calibration)."""
@@ -5153,7 +5428,7 @@ class FishingBot:
                     self.on_profile_learned(None)
                 except Exception as e:
                     diag.exc(tag=self.diag_tag)
-                    self._log(f"Could not clear saved profile: {e}")
+                    self._log(T("Could not clear saved profile: {e}", e=e))
         if diag.ENABLED:
             diag.log("DECISION", f"discarding learned profile {profile.to_dict()}: {why}; back to "
                                  f"{(saved or DetectionProfile()).name}", tag=self.diag_tag)
@@ -5162,7 +5437,7 @@ class FishingBot:
         self._reset_calibration()
         self._games_without_fish = 0
         self._fish_ever_seen = False
-        self._log(f"Learned minigame profile {why} — discarded, recalibrating")
+        self._log(T("Learned minigame profile {why} — discarded, recalibrating", why=why))
 
     def _reset_calibration(self):
         """Forgets where the panel is; the next cast looks for it again."""
@@ -5178,7 +5453,7 @@ class FishingBot:
         self._games_without_fish = 0
         self._fish_ever_seen = False
         self._update_region_cache()
-        self._log("Panel found but no fish with the known colors — learning the fish from its movement")
+        self._log(T("Panel found but no fish with the known colors — learning the fish from its movement"))
 
     def _note_fishless_game(self) -> bool:
         """Counts games in which the panel was open but no fish was ever
@@ -5197,15 +5472,16 @@ class FishingBot:
         if not self._adaptive:
             self._stop_bot(
                 self.STOP_FISH_NOT_DETECTED,
-                f"[W{self.bot_id+1}] The minigame opened {self._no_fish_games} times but its fish was never "
-                f"seen: this client draws it differently (adapting to re-skinned minigames is off in the "
-                f"configuration file: set adaptive_detection to true). "
-                f"Stopping bot.")
+                self._w(T("The minigame opened {no_fish_games} times but its fish was never seen: this "
+                          "client draws it differently (adapting to re-skinned minigames is off in the "
+                          "configuration file: set adaptive_detection to true). Stopping bot.",
+                          no_fish_games=self._no_fish_games)))
             return False
         if not self._no_fish_warned:
             self._no_fish_warned = True
-            self._log(f"The fish was not seen in the last {self._no_fish_games} games — each one costs a "
-                      f"bait. If this goes on, check the game window is uncovered.")
+            self._log(T("The fish was not seen in the last {no_fish_games} games — each one costs a "
+                        "bait. If this goes on, check the game window is uncovered.",
+                        no_fish_games=self._no_fish_games))
         return True
 
     def _abort_stuck_game(self):
@@ -5219,11 +5495,14 @@ class FishingBot:
                                     (0, 0) + tuple(self.window_manager.get_window_rect()[2:]))
             self._stop_bot(
                 self.STOP_FALSE_DETECTION,
-                f"[W{self.bot_id+1}] Something on screen was taken for the minigame {self._stuck_games} times "
-                f"in a row (it never closed). Move the camera away from water/UI of the minigame's color "
-                f"and start again. Stopping bot.")
+                self._w(T("Something on screen was taken for the minigame {stuck_games} times in a row "
+                          "(it never closed). Move the camera away from water/UI of the minigame's "
+                          "color and start again. Stopping bot.",
+                          stuck_games=self._stuck_games)))
             return
-        self._log(f"Minigame still 'open' after {self._MAX_GAME_SECONDS:.0f}s — false detection, recalibrating")
+        self._log(T("Minigame still 'open' after {max_game_seconds:.0f}s — false detection, "
+                    "recalibrating",
+                    max_game_seconds=self._MAX_GAME_SECONDS))
         if diag.ENABLED:
             region = self.region
             rel = (region.left, region.top, region.width, region.height) if region else None
@@ -5354,17 +5633,20 @@ class FishingBot:
                     f"{n}={v:.3f}@{p}" for v, n, p in sorted(diag_peaks, reverse=True)), tag=self.diag_tag)
 
             if self.on_status_update:
-                self.on_status_update(f"[W{self.bot_id+1}] Inventory scan: found {found_count} existing items (ignoring)")
+                self.on_status_update(self._w(T("Inventory scan: found {found_count} existing items "
+                                                "(ignoring)",
+                                                found_count=found_count)))
 
             # Detect empty slots on current page
             self._empty_slot_positions = self._read_free_slots(inventory_frame)
             if self.on_status_update:
-                self.on_status_update(f"[W{self.bot_id+1}] Found {len(self._empty_slot_positions)} empty inventory slots")
+                self.on_status_update(self._w(T("Found {n_empty_slot_positions} empty inventory slots",
+                                                n_empty_slot_positions=len(self._empty_slot_positions))))
 
         except Exception as e:
             diag.exc("inventory scan", tag=self.diag_tag)
             if self.on_status_update:
-                self.on_status_update(f"[W{self.bot_id+1}] Error scanning inventory: {e}")
+                self.on_status_update(self._w(T("Error scanning inventory: {e}", e=e)))
     
     def _rescan_inventory_state(self):
         """Clears all slot state and rebuilds it from the currently visible inventory page.
@@ -5434,9 +5716,10 @@ class FishingBot:
             self._diag_negative("inventory_not_visible", self.capture_inventory_area(), self._diag_inv_rect)
         self._stop_bot(
             self.STOP_INVENTORY_NOT_VISIBLE,
-            f"[W{self.bot_id+1}] The inventory is not where it was configured {when} (closed, moved, or "
-            f"no slot or tab recognized). Open it at the configured place, or set the page tabs again. "
-            f"Stopping bot.")
+            self._w(T("The inventory is not where it was configured {when} (closed, moved, or no slot "
+                      "or tab recognized). Open it at the configured place, or set the page tabs "
+                      "again. Stopping bot.",
+                      w=self.bot_id+1, when=when)))
         return False
 
     def _inventory_full_stop(self, when: str = ""):
@@ -5447,12 +5730,12 @@ class FishingBot:
             # again from the start (the pause/resume path does exactly that).
             diag.log("DECISION", f"'all pages full'{when} rests on a blank inventory capture: "
                                  f"not believed", tag=self.diag_tag)
-            self._log("The inventory could not be seen (blank capture) — not judging it full")
+            self._log(T("The inventory could not be seen (blank capture) — not judging it full"))
             if self._wait_for_inventory_capture():
                 self._was_paused = True
                 self._full_rescan_wanted = True
             return
-        if not self._require_inventory_visible("when judging it full"):
+        if not self._require_inventory_visible(T("when judging it full")):
             return
         if diag.ENABLED:
             diag.log("DECISION", f"every configured inventory page reads as full{when}: page coords "
@@ -5461,12 +5744,12 @@ class FishingBot:
                      tag=self.diag_tag)
             self._diag_negative("inventory_full_stop", self.capture_inventory_area(), self._diag_inv_rect)
         self._stop_bot(self.STOP_INVENTORY_FULL,
-                       f"[W{self.bot_id+1}] All inventory pages full{when} — stopping bot")
+                       self._w(T("All inventory pages full{when} — stopping bot", w=self.bot_id+1, when=when)))
 
     def _switch_inventory_page(self):
         """Advances through remaining configured inventory pages until one with empty slots is found.
         If all pages are full, stops the bot."""
-        if not self._require_inventory_visible("before switching pages"):
+        if not self._require_inventory_visible(T("before switching pages")):
             return
         while self.running:
             next_page = self._current_inv_page + 1
@@ -5480,7 +5763,7 @@ class FishingBot:
                 diag.log("DECISION", f"page {page_num} is not configured: no further page", tag=self.diag_tag)
                 break
 
-            self._log(f"Switching to inventory page {page_num}")
+            self._log(T("Switching to inventory page {page_num}", page_num=page_num))
             if diag.ENABLED:
                 diag.log("DECISION", f"switching from page {self._current_inv_page + 1} to {page_num} at {page_pos}",
                          tag=self.diag_tag)
@@ -5494,7 +5777,7 @@ class FishingBot:
             if self._empty_slot_positions:
                 return  # Found a page with space — done
 
-            self._log(f"Page {page_num} also full, trying next...")
+            self._log(T("Page {page_num} also full, trying next...", page_num=page_num))
 
         if self.running:
             self._inventory_full_stop()
@@ -5504,7 +5787,7 @@ class FishingBot:
         page tab. Going through every page again (the startup scan) clicks
         all tabs on every resume; showing the page the bot was on and
         re-reading it is enough. A full page moves on as after a catch."""
-        if not self._require_inventory_visible("after the pause"):
+        if not self._require_inventory_visible(T("after the pause")):
             return
         page_pos = self.config.get(f'inv_page_{self._current_inv_page + 1}_pos')
         if page_pos and not self._goto_page(page_pos):
@@ -5527,7 +5810,7 @@ class FishingBot:
         fish_actions = self.config.get('fish_actions', {})
         first_page_with_empty = None
         nav_failed = False
-        if not self._require_inventory_visible("at startup"):
+        if not self._require_inventory_visible(T("at startup")):
             return
 
         for page_idx in range(8):
@@ -5538,7 +5821,8 @@ class FishingBot:
             if page_idx > 0 and not page_pos:
                 break  # Hit an unconfigured page — no more pages
 
-            self._log(f"Startup: {'scanning' if auto else 'checking'} inventory page {page_num}")
+            self._log(T("Startup: scanning inventory page {page_num}", page_num=page_num) if auto else
+                      T("Startup: checking inventory page {page_num}", page_num=page_num))
 
             if page_pos:
                 if not self._goto_page(page_pos):
@@ -5583,7 +5867,7 @@ class FishingBot:
             diag.log("DECISION", f"startup: no page with an empty slot (nav_failed={nav_failed}, "
                                  f"auto handling={auto})", tag=self.diag_tag)
             if not nav_failed:
-                self._inventory_full_stop(" at startup")
+                self._inventory_full_stop(T(" at startup"))
             return
 
         # Navigate back to the first page that has empty slots (if we advanced past it)
@@ -5591,7 +5875,8 @@ class FishingBot:
             target_page_num = first_page_with_empty + 1
             page_pos = self.config.get(f'inv_page_{target_page_num}_pos')
             if page_pos:
-                self._log(f"Startup: returning to page {target_page_num} (first with empty slots)")
+                self._log(T("Startup: returning to page {target_page_num} (first with empty slots)",
+                            target_page_num=target_page_num))
                 if not self._goto_page(page_pos, settle=0.5):
                     # The last page scanned is still on screen, and it may be
                     # full: watched instead of the page catches land on, the
@@ -5609,7 +5894,9 @@ class FishingBot:
                 # not register, or items landed there meanwhile): find the
                 # next page with room rather than starting with none tracked.
                 if not self._empty_slot_positions and self.running:
-                    self._log(f"Startup: page {target_page_num} now full — scanning for next available page")
+                    self._log(T("Startup: page {target_page_num} now full — scanning for next "
+                                "available page",
+                                target_page_num=target_page_num))
                     self._switch_inventory_page()
 
     def _startup_process_page(self, fish_actions: dict) -> None:
@@ -5752,7 +6039,8 @@ class FishingBot:
                     keep_count += 1
 
             if self.on_status_update and keep_count:
-                self.on_status_update(f"[W{self.bot_id+1}] Startup: {keep_count} 'keep' items (ignored)")
+                self.on_status_update(self._w(T("Startup: {keep_count} 'keep' items (ignored)",
+                                                keep_count=keep_count)))
 
             # Pass 2: open/drop everything else (identify_item skips _ignored_positions)
             processed_count = 0
@@ -5774,19 +6062,21 @@ class FishingBot:
                 processed_count += 1
 
             if self.on_status_update and processed_count:
-                self.on_status_update(f"[W{self.bot_id+1}] Startup: processed {processed_count} open/drop items")
+                self.on_status_update(self._w(T("Startup: processed {processed_count} open/drop items",
+                                                processed_count=processed_count)))
 
             # Final empty-slot scan after all items have been handled
             inventory_frame = self.capture_inventory_area()
             self._empty_slot_positions = self._read_free_slots(inventory_frame)
             if self.on_status_update:
                 self.on_status_update(
-                    f"[W{self.bot_id+1}] Startup: {len(self._empty_slot_positions)} empty slots on this page")
+                    self._w(T("Startup: {n_empty_slot_positions} empty slots on this page",
+                              n_empty_slot_positions=len(self._empty_slot_positions))))
 
         except Exception as e:
             diag.exc("processing inventory page", tag=self.diag_tag)
             if self.on_status_update:
-                self.on_status_update(f"[W{self.bot_id+1}] Error processing inventory page: {e}")
+                self.on_status_update(self._w(T("Error processing inventory page: {e}", e=e)))
 
     def _load_classic_fish_template(self):
         """Loads the classic_fish.jpg template for classic fishing mode."""
@@ -5804,14 +6094,15 @@ class FishingBot:
                 if template is not None:
                     FishingBot._classic_fish_template = cv2.cvtColor(template, cv2.COLOR_BGR2GRAY)
                     if self.on_status_update:
-                        self.on_status_update(f"[W{self.bot_id+1}] Loaded classic fish template")
+                        self.on_status_update(self._w(T("Loaded classic fish template")))
             except Exception as e:
                 diag.exc(tag=self.diag_tag)
                 if self.on_status_update:
-                    self.on_status_update(f"[W{self.bot_id+1}] Error loading classic fish template: {e}")
+                    self.on_status_update(self._w(T("Error loading classic fish template: {e}", e=e)))
         else:
             if self.on_status_update:
-                self.on_status_update(f"[W{self.bot_id+1}] Classic fish template not found at assets/fishing/classic_fish.jpg")
+                self.on_status_update(self._w(T("Classic fish template not found at "
+                                                "assets/fishing/classic_fish.jpg")))
         
         return FishingBot._classic_fish_template
 
@@ -5897,8 +6188,8 @@ class FishingBot:
             # as a catch (bait counter running down, misses never noticed).
             self._stop_bot(
                 self.STOP_ERROR,
-                f"[W{self.bot_id+1}] Classic fishing needs assets/fishing/classic_fish.jpg, which could not "
-                f"be loaded. Reinstall the bot. Stopping bot.")
+                self._w(T("Classic fishing needs assets/fishing/classic_fish.jpg, which could not be "
+                          "loaded. Reinstall the bot. Stopping bot.")))
             return False
         
         start_time = time.perf_counter()
@@ -6116,7 +6407,7 @@ class FishingBot:
                 except Exception as e:
                     diag.exc("classic fish detection", tag=self.diag_tag)
                     if self.on_status_update:
-                        self.on_status_update(f"[W{self.bot_id+1}] Error detecting classic fish: {e}")
+                        self.on_status_update(self._w(T("Error detecting classic fish: {e}", e=e)))
                     time.sleep(0.1)
         
             lp.set("result", "timeout" if self.running else "stopped")
@@ -6124,7 +6415,7 @@ class FishingBot:
             self._diag_negative("classic_fish_not_found", frame, None,
                                 note="centered 250 px bar of the upper half, last frame of the wait")
         if self.on_status_update:
-            self.on_status_update(f"[W{self.bot_id+1}] Classic fish detection timeout")
+            self.on_status_update(self._w(T("Classic fish detection timeout")))
         return False
     
     def _other_emote(self, frame, box: dict, how: str, lp) -> bool:
@@ -6212,7 +6503,7 @@ class FishingBot:
             time.sleep(min(0.05, max(0.0, reel_at - time.perf_counter())))
         if self.on_status_update:
             how = "bubble shape" if scale is None else f"confidence: {confidence:.2f}, scale: {scale:.1f}x"
-            self.on_status_update(f"[W{self.bot_id+1}] Classic fish detected ({how}, delay: {delay}s)")
+            self.on_status_update(self._w(T("Classic fish detected ({how}, delay: {delay}s)", how=how, delay=delay)))
         return True
 
     def _wait_while_paused(self) -> bool:
@@ -6263,8 +6554,8 @@ class FishingBot:
                                 (0, 0) + tuple(self.window_manager.get_window_rect()[2:]))
         self._stop_bot(
             self.STOP_GAME_SCREEN_LOST,
-            f"[W{self.bot_id+1}] No bite and the inventory is gone from the screen — disconnected, dead, "
-            f"or on the login screen? Bait was not written off. Stopping bot.")
+            self._w(T("No bite and the inventory is gone from the screen — disconnected, dead, or on "
+                      "the login screen? Bait was not written off. Stopping bot.")))
         return False
 
     # How long the cast key is held. The game casts from a key *state*
@@ -6294,6 +6585,11 @@ class FishingBot:
             return True
         self._report_cast(cast_wait, False)
         self.consecutive_failures += 1
+        if self._retrying_keys:
+            # A key tried again at the end already had its full run of
+            # misses (whose waits grow); a lag spike would not last through
+            # two more, while a really empty key would cost another minute.
+            limit = min(limit, self._RETRY_KEY_MISS_LIMIT)
         if self._cast_hold() < self._CAST_HOLD_MAX:
             # The cast may not have been taken at all (a frame longer than
             # the tap): this window's casts are held longer from now on
@@ -6302,12 +6598,15 @@ class FishingBot:
                                  f"(a slow client may not see a shorter press)", tag=self.diag_tag)
         if self.consecutive_failures >= 2 and not self._game_screen_still_there():
             return False
-        self._log(f"{what} ({self.consecutive_failures}/{limit})")
+        self._log(T("{what} ({consecutive_failures}/{limit})",
+                    what=what, consecutive_failures=self.consecutive_failures, limit=limit))
         diag.log("DECISION", f"missed bite {self.consecutive_failures}/{limit}: "
                              f"{'cast again' if self.consecutive_failures < limit else 'bait key assumed empty'}",
                  tag=self.diag_tag)
         if self.consecutive_failures < limit:
             return True
+        if self._bite_ever_seen and self._misses_not_from_bait(limit, what):
+            return False
         if not self._bite_ever_seen:
             # Nothing has ever bitten in this session: there is no telling
             # whether the bait key is empty or the bite is just not seen.
@@ -6317,25 +6616,78 @@ class FishingBot:
             # Classic: the bite bubble shows above the character's head for
             # about a second, so a game window there (the area map opens in
             # that spot on some clients) hides every bite.
-            hint = ("If the fish icon does appear above your character: keep the game window uncovered, "
-                    "close game windows over your character's head (the area map, M) and keep the "
-                    "camera as usual." if classic else
-                    "If the minigame does open on screen: keep the game window uncovered, or use "
-                    "Classic fishing if this server has no minigame.")
+            hint = (T("If the fish icon does appear above your character: keep the game window uncovered, "
+                      "close game windows over your character's head (the area map, M) and keep the "
+                      "camera as usual.") if classic else
+                    T("If the minigame does open on screen: keep the game window uncovered, or use "
+                      "Classic fishing if this server has no minigame."))
             self._stop_bot(
                 self.STOP_NO_BITE,
-                f"[W{self.bot_id+1}] {self.consecutive_failures} casts and no "
-                f"{'bite' if classic else 'minigame'} seen in this session. Is there bait on key "
-                f"{self.get_bait_key(self.bait_counter)}? {hint} Stopping bot.")
+                self._w(T("{consecutive_failures} casts and no bite seen in this session. Is there "
+                          "bait on key {bait_key}? {hint} Stopping bot.",
+                          consecutive_failures=self.consecutive_failures,
+                          bait_key=self.get_bait_key(self.bait_counter), hint=hint) if classic else
+                        T("{consecutive_failures} casts and no minigame seen in this session. Is there "
+                          "bait on key {bait_key}? {hint} Stopping bot.",
+                          consecutive_failures=self.consecutive_failures,
+                          bait_key=self.get_bait_key(self.bait_counter), hint=hint)))
             return False
         self.adjust_bait_tier()
         if self.bait_counter <= 0:
             self._stop_bot(
                 self.STOP_BAIT_DEPLETED,
-                f"[W{self.bot_id+1}] Bait depleted after consecutive failures. Stopping bot."
+                self._w(T("Bait depleted after consecutive failures. Stopping bot."))
             )
             return False
         return True
+
+    def _misses_not_from_bait(self, limit: int, what: str) -> bool:
+        """``limit`` misses in a row, after bites earlier in the session: is
+        something other than an empty bait key behind them? Then the bot
+        stops (True) and the key is not written off. Two cases:
+
+        - the world around the character is mostly not what it was at the
+          last bite: the character was moved (a click on the ground, a
+          teleport, a monster pushing it) or a game window covers the view;
+        - the key before was written off and this one had no bite either:
+          two keys rarely run out one right after the other, while a chat box
+          or game menu left open, the rod out of hand or a dead character
+          stop every cast on every key. Written off, the keys were lost for
+          good and the bot ended in a false "bait used up". (Not while trying
+          a key again at the end: the keys after it are used up.)"""
+        key = self.get_bait_key(self.bait_counter)
+        moved, detail = self._scene_moved_since_bite()
+        diag.log("DECISION", f"{self.consecutive_failures} misses: scene check: {detail}; bite since the last "
+                             f"write-off: {self._bite_since_write_off}; retrying a key: {self._retrying_keys}",
+                 tag=self.diag_tag)
+        if moved:
+            if diag.ENABLED:
+                self._diag_negative("character_moved", self.capture_full_window(),
+                                    (0, 0) + tuple(self.window_manager.get_window_rect()[2:]), note=detail)
+            self._stop_bot(
+                self.STOP_CHARACTER_MOVED,
+                self._w(T("{what} {consecutive_failures} times in a row, and the view around the "
+                          "character has changed since the last bite: the character was probably moved "
+                          "away from the water (a click on the ground, a teleport, a monster), or a "
+                          "game window covers the view. Bait key {key} was not counted as empty. Put "
+                          "the character back at the water, then start again.",
+                          w=self.bot_id+1, what=what, consecutive_failures=self.consecutive_failures, key=key)))
+            return True
+        if not self._bite_since_write_off and not self._retrying_keys:
+            before = self._last_written_off_key or T("the one before")
+            self._stop_bot(
+                self.STOP_NOT_THE_BAIT,
+                self._w(T("{what} {consecutive_failures} times on bait key {key}, right after key "
+                          "{before} was counted as empty. Two keys rarely run out one right after the "
+                          "other, so something else is probably stopping the casts: the chat box or "
+                          "the game menu (Esc) left open, the character away from the water, the "
+                          "fishing rod not in hand, or the character dead. Fix that and start again; "
+                          "key {key} was not counted as empty. If it really is empty, refill it (or "
+                          "untick it on the Fishing tab).",
+                          w=self.bot_id+1, what=what, consecutive_failures=self.consecutive_failures, key=key,
+                          before=before)))
+            return True
+        return False
 
     def _play_minigame(self) -> Tuple[bool, int]:
         """Plays one open minigame until its panel closes.
@@ -6398,7 +6750,7 @@ class FishingBot:
                     window_active, fish_pos = self.atomic_capture_and_click(reaction)
                 except Exception as e:
                     diag.exc("minigame frame", tag=self.diag_tag)
-                    self._log(f"Error: {e}")
+                    self._log(T("Error: {e}", e=e))
                     time.sleep(0.05)
                     continue
 
@@ -6444,7 +6796,8 @@ class FishingBot:
 
                     lp.set("result", f"game over after {game_time:.2f}s, hits={game_hits}, "
                                      f"fish seen={self._game_fish_seen}")
-                    self._log(f"Game finished. Total: {self.total_games}, Bait: {self.bait_counter}")
+                    self._log(T("Game finished. Total: {total_games}, Bait: {bait_counter}",
+                                total_games=self.total_games, bait_counter=self.bait_counter))
                     if diag.ENABLED and self._last_panel_frame is not None:
                         # The last open frame shows the hit counter (x/3) and
                         # the timer: whether this game was won.
@@ -6502,10 +6855,12 @@ class FishingBot:
     def _play_game(self):
         # Refresh timing cache from config once per session — never read inside loops
         self._load_timings()
+        humanize.CHECK_USER_INPUT = bool(self.config.get("pause_on_mouse_move", True))
+        humanize.forget_cursor()
 
         requested_backend = str(self.config.get('input_backend', 'auto')).lower()
         if requested_backend == 'interception' and getattr(self.mouse_backend, 'name', '') != 'interception':
-            self._log("Interception requested but unavailable; using PyAutoGUI")
+            self._log(T("Interception requested but unavailable; using PyAutoGUI"))
         if diag.ENABLED:
             self._diag_bot_header(requested_backend)
 
@@ -6517,14 +6872,16 @@ class FishingBot:
             if self.on_bait_update:
                 self.on_bait_update(self.bot_id, self.bait_counter)
             if self.on_status_update:
-                self.on_status_update(f"[W{self.bot_id+1}] Bait counter was 0! Reset to {max_bait}.")
+                self.on_status_update(self._w(T("Bait counter was 0! Reset to {max_bait}.", max_bait=max_bait)))
         
         if self.on_status_update:
-            self.on_status_update(f"[W{self.bot_id+1}] Bot started! Bait: {self.bait_counter}")
+            self.on_status_update(self._w(T("Bot started! Bait: {bait_counter}", bait_counter=self.bait_counter)))
 
         if self._stop_if_window_unavailable():
             return
-        
+        if self._stop_if_input_blocked():
+            return
+
         # Prove per-window capture while this window is in front, so covered
         # windows can be read from then on.
         with input_lock:
@@ -6542,6 +6899,8 @@ class FishingBot:
         self._handle_quest_dialog()
         if not self.running:
             return
+        if self._stop_if_item_on_cursor("start"):
+            return
 
         # Started with a minigame running (stopped or paused mid-game and
         # started again): it is played first. The inventory scan would let
@@ -6551,7 +6910,7 @@ class FishingBot:
         if open_at_start:
             diag.log("DECISION", f"minigame already open at {open_at_start} at the start: playing it first, "
                                  f"the inventory scan comes after it", tag=self.diag_tag)
-            self._log("Minigame already open — playing it first, then scanning the inventory")
+            self._log(T("Minigame already open — playing it first, then scanning the inventory"))
             self._line_out = True
             self._startup_scan_after_game = True
         else:
@@ -6605,6 +6964,7 @@ class FishingBot:
                 self._last_cast_wait = None
                 self._game_end_time = None
                 self._mount_toggled = False   # the player had the controls: mount state unknown
+                self._scene_at_bite = None    # ...and may have turned the camera
                 # ...except when the bot's own quick skip lost its second
                 # CTRL+G right before the pause: then the character is most
                 # likely on the horse, and the first miss must get the
@@ -6617,14 +6977,16 @@ class FishingBot:
                 self._handle_quest_dialog()
                 if not self.running:
                     break
+                if self._stop_if_item_on_cursor("resume"):
+                    break
                 if self._full_rescan_wanted:
                     self._full_rescan_wanted = False
-                    self._log("Re-scanning inventory...")
+                    self._log(T("Re-scanning inventory..."))
                     self._startup_scan_and_process_all_pages()
                 elif self._startup_scan_after_game:
                     pass   # the game open at the start is still out: the scan comes after it
                 else:
-                    self._log("Resumed — re-reading the current inventory page...")
+                    self._log(T("Resumed — re-reading the current inventory page..."))
                     self._resume_inventory_check()
                 if not self.running:
                     break
@@ -6655,6 +7017,7 @@ class FishingBot:
                 already_open = None
                 if not classic:
                     before_cast = self.capture_full_window()
+                    self._cast_frame = before_cast
                     # Never cast into the Golden Tuna dialog: the keys do
                     # nothing there and the cast would count as a miss
                     if self._handle_quest_dialog(before_cast):
@@ -6666,7 +7029,7 @@ class FishingBot:
                     if already_open:
                         diag.log("DECISION", f"minigame already open at {already_open} before the cast: "
                                              f"playing it instead of casting", tag=self.diag_tag)
-                        self._log("Minigame already open — playing it")
+                        self._log(T("Minigame already open — playing it"))
                 elif self._quest_dialog_watch() and self._handle_quest_dialog():
                     continue
                 if diag.ENABLED:
@@ -6690,8 +7053,9 @@ class FishingBot:
                         if self._cast_errors >= self._CAST_ERROR_LIMIT:
                             self._stop_bot(
                                 self.STOP_KEYBOARD_ERROR,
-                                f"[W{self.bot_id+1}] The cast keys could not be sent "
-                                f"({self._cast_error}). Stopping bot.")
+                                self._w(T("The cast keys could not be sent ({cast_error}). Stopping "
+                                          "bot.",
+                                          cast_error=self._cast_error)))
                             break
                         self._sleep_interruptible(0.5)
                         continue
@@ -6701,8 +7065,9 @@ class FishingBot:
                     elif now - self._focus_fail_since >= self._FOCUS_GIVE_UP:
                         self._stop_bot(
                             self.STOP_WINDOW_UNAVAILABLE,
-                            f"[W{self.bot_id+1}] The game window could not be brought to the front for "
-                            f"{self._FOCUS_GIVE_UP:.0f} s. Stopping bot.")
+                            self._w(T("The game window could not be brought to the front for "
+                                      "{focus_give_up:.0f} s. Stopping bot.",
+                                      focus_give_up=self._FOCUS_GIVE_UP)))
                         break
                     self._sleep_interruptible(0.5)
                     continue
@@ -6764,11 +7129,11 @@ class FishingBot:
                             self._mount_toggled = False
                             diag.log("DECISION", "miss right after the bot's own CTRL+G: not counted, "
                                                  "toggling the mount back", tag=self.diag_tag)
-                            self._log("No minigame after CTRL+G — pressing CTRL+G again (miss not counted)")
+                            self._log(T("No minigame after CTRL+G — pressing CTRL+G again (miss not counted)"))
                             self.press_ctrl_key(mount_key)
                             self._sleep_interruptible(self._MOUNT_SETTLE)
                             continue
-                        if not self._on_missed_bite(cast_wait, self._MAX_BITE_FAILURES, "Minigame not detected"):
+                        if not self._on_missed_bite(cast_wait, self._MAX_BITE_FAILURES, T("Minigame not detected")):
                             break
                         if horse_skip and self._quickskip_unchecked:
                             # The quick skip's second CTRL+G can be lost when
@@ -6784,7 +7149,7 @@ class FishingBot:
                             # toggle would (diag 20261121_122030).
                             self._quickskip_unchecked = False
                             self._qs_second_lost = False
-                            self._log("No minigame — pressing CTRL+G in case the character is still on the horse")
+                            self._log(T("No minigame — pressing CTRL+G in case the character is still on the horse"))
                             self._mount_toggled = self.press_ctrl_key(mount_key)
                             self._sleep_interruptible(self._MOUNT_SETTLE)
                         elif horse_skip:
@@ -6801,6 +7166,7 @@ class FishingBot:
 
                     # Reset failure counter on successful minigame detection
                     self.consecutive_failures = 0
+                    self._note_bite_scene(self._cast_frame)
                     self._mount_toggled = False   # a cast worked: on foot now
                     self._quickskip_unchecked = False
                     self._qs_second_lost = False
@@ -6857,17 +7223,17 @@ class FishingBot:
                             self._mount_toggled = False
                             diag.log("DECISION", "classic miss right after the bot's own CTRL+G: not counted, "
                                                  "toggling the mount back", tag=self.diag_tag)
-                            self._log("No bite after CTRL+G — pressing CTRL+G again (miss not counted)")
+                            self._log(T("No bite after CTRL+G — pressing CTRL+G again (miss not counted)"))
                             self.press_ctrl_key(mount_key)
                             time.sleep(0.15)
                             continue
                         classic_limit = max(1, int(self.config.get('classic_miss_limit', 3)))
-                        if not self._on_missed_bite(cast_wait, classic_limit, "No fish bite detected"):
+                        if not self._on_missed_bite(cast_wait, classic_limit, T("No fish bite detected")):
                             break
                         # CTRL+G toggles the mount: it dismounts when the miss
                         # was caused by riding. When the character was on foot
                         # it mounts instead, and the next miss is handled above.
-                        self._log("Pressing CTRL+G to dismount horse...")
+                        self._log(T("Pressing CTRL+G to dismount horse..."))
                         self._mount_toggled = self.press_ctrl_key(mount_key)
                         time.sleep(0.15)
                         continue
@@ -6876,6 +7242,7 @@ class FishingBot:
 
                     # Reset failure counter on successful fish detection
                     self.consecutive_failures = 0
+                    self._note_bite_scene(self.capture_full_window())
                     self._bite_ever_seen = True
                     self._report_cast(cast_wait, True)
 
@@ -6903,7 +7270,7 @@ class FishingBot:
                         # still out; the recast wait below lets it run out
                         # before the next cast.
                         diag.log("DECISION", "classic reel key not sent: round not counted", tag=self.diag_tag)
-                        self._log("Could not send the reel key (game window not in front) — round not counted")
+                        self._log(T("Could not send the reel key (game window not in front) — round not counted"))
                         if self._wait_before_recast():
                             self._was_paused = True
                         continue
@@ -6912,7 +7279,8 @@ class FishingBot:
                     self.total_games += 1
                     if not self._fish_bait_cast:
                         self.bait_counter -= 1
-                    self._log(f"Classic catch! Total: {self.total_games}, Bait: {self.bait_counter}")
+                    self._log(T("Classic catch! Total: {total_games}, Bait: {bait_counter}",
+                                total_games=self.total_games, bait_counter=self.bait_counter))
                     if self.on_bait_update:
                         self.on_bait_update(self.bot_id, self.bait_counter)
                     if self.on_stats_update:
@@ -6943,7 +7311,7 @@ class FishingBot:
 
             except Exception as e:
                 diag.exc("play_game loop", tag=self.diag_tag)
-                self._log(f"Error in play_game: {e}")
+                self._log(T("Error in play_game: {e}", e=e))
                 now = time.perf_counter()
                 self._loop_errors = [t for t in self._loop_errors if now - t < self._LOOP_ERROR_WINDOW]
                 self._loop_errors.append(now)
@@ -6952,8 +7320,10 @@ class FishingBot:
                     # fills the log. Stop with a reason the player can see.
                     self._stop_bot(
                         self.STOP_REPEATED_ERROR,
-                        f"[W{self.bot_id+1}] {len(self._loop_errors)} errors within "
-                        f"{self._LOOP_ERROR_WINDOW:.0f} s (last: {e}). Stopping bot.")
+                        self._w(T("{n_loop_errors} errors within {loop_error_window:.0f} s (last: "
+                                  "{e}). Stopping bot.",
+                                  n_loop_errors=len(self._loop_errors), loop_error_window=self._LOOP_ERROR_WINDOW,
+                                  e=e)))
                     break
                 time.sleep(0.5)
 
@@ -6984,7 +7354,8 @@ class FishingBot:
                              f"games={self.total_games} bait={self.bait_counter} manual={self._manually_stopped}",
                  tag=self.diag_tag)
         if self.on_status_update:
-            self.on_status_update(f"[W{self.bot_id+1}] Bot finished! Total games: {self.total_games}")
+            self.on_status_update(self._w(T("Bot finished! Total games: {total_games}",
+                                            total_games=self.total_games)))
         self.running = False
         self._notify_bot_stop_once()
 
@@ -7080,7 +7451,7 @@ class FishingBot:
         except Exception as e:
             # Never leave the GUI showing a bot that is no longer running.
             diag.exc("bot thread", tag=self.diag_tag)
-            self._log(f"Bot stopped by an unexpected error: {e}")
+            self._log(T("Bot stopped by an unexpected error: {e}", e=e))
             self._stop_bot(self.STOP_ERROR)
         finally:
             self.capture.close()
@@ -7092,7 +7463,7 @@ class FishingBot:
         self._set_stop_reason(self.STOP_MANUAL)
         self.running = False
         if self.on_status_update:
-            self.on_status_update(f"[W{self.bot_id+1}] Bot stopped")
+            self.on_status_update(self._w(T("Bot stopped")))
 
 
 # Diagnostic log: entry/exit of every method that takes part in a bot's work

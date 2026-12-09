@@ -46,7 +46,7 @@ from PySide6.QtWidgets import (
     QAbstractButton, QApplication, QButtonGroup, QCheckBox, QRadioButton, QColorDialog, QComboBox, QDialog,
     QFileDialog, QFrame, QGraphicsOpacityEffect, QGridLayout, QHBoxLayout,
     QLabel, QLineEdit, QMainWindow, QMessageBox, QPlainTextEdit, QPushButton, QScrollArea,
-    QSizePolicy, QSlider, QStackedWidget, QToolTip, QVBoxLayout, QWidget,
+    QSizePolicy, QSlider, QStackedWidget, QSystemTrayIcon, QToolTip, QVBoxLayout, QWidget,
 )
 
 # Make src/ importable when running as a script.
@@ -57,8 +57,11 @@ if _HERE not in sys.path:
 from utils import (  # noqa: E402
     DEBUG_MODE_EN, DEBUG_PRINTS, DISCORD_INVITE_URL, MAX_WINDOWS,
     get_resource_path, is_bait_fish, normalize_fish_action, with_dead_fish_actions,
-    load_window_icon, play_pause_beep, play_rickroll_beep,
+    load_window_icon, play_pause_beep, play_problem_beep, play_rickroll_beep,
 )
+import humanize  # noqa: E402
+import i18n  # noqa: E402
+from i18n import N_, T, tr  # noqa: E402
 import diag  # noqa: E402
 import dialog_watch  # noqa: E402
 import disguise  # noqa: E402
@@ -157,7 +160,7 @@ SANS = "'Segoe UI', 'Inter', system-ui, sans-serif"
 # only the selected one can be started, and the switch is locked while it runs.
 MODE_FISHING = "fishing"
 MODE_JIGSAW = "jigsaw"
-MODE_NAMES = {MODE_FISHING: "Fishing", MODE_JIGSAW: "Jigsaw Puzzle"}
+MODE_NAMES = {MODE_FISHING: N_("Fishing"), MODE_JIGSAW: N_("Jigsaw Puzzle")}   # shown with tr()/local()
 # Former options that are now always on (no checkbox): the Golden Tuna answer
 # (harmless where the dialog does not exist), learning re-skinned minigame
 # colors and shortening the wait before the next cast.
@@ -165,7 +168,7 @@ ALWAYS_ON_KEYS = ("golden_tuna", "adaptive_detection", "adaptive_recast_wait")
 # Each activity has its own color (mode buttons, the bar under them, the mode
 # tag), so the selected one is seen at a glance whatever the accent color.
 MODE_COLORS = {MODE_FISHING: "#5aa9ff", MODE_JIGSAW: "#b46cf2"}
-MODE_TAGS = {MODE_FISHING: "FISHBOT MODE", MODE_JIGSAW: "JIGSAW PUZZLE SOLVER MODE"}
+MODE_TAGS = {MODE_FISHING: N_("FISHBOT MODE"), MODE_JIGSAW: N_("JIGSAW PUZZLE SOLVER MODE")}
 
 # Interface size. Everything is laid out in logical pixels for a 920x664
 # window; Qt's own scale factor (QT_SCALE_FACTOR) enlarges or shrinks text,
@@ -174,7 +177,7 @@ MODE_TAGS = {MODE_FISHING: "FISHBOT MODE", MODE_JIGSAW: "JIGSAW PUZZLE SOLVER MO
 # which on small or strongly OS-scaled screens means going below 100 %.
 WINDOW_W, WINDOW_H = 920, 664     # the dashboard's 8 window rows fit without empty space
 MIN_UI_SCALE = 0.7
-UI_SCALE_CHOICES = [("auto", "Auto"), ("1.0", "100%"), ("1.15", "115%"),
+UI_SCALE_CHOICES = [("auto", N_("Auto")), ("1.0", "100%"), ("1.15", "115%"),
                     ("1.25", "125%"), ("1.5", "150%"), ("1.75", "175%")]
 MIN_WINDOW_H = 520             # shortest window: the tab body scrolls below 664
 ACTIVE_UI_SCALE = 1.0          # set by main()
@@ -241,7 +244,7 @@ def show_help(parent, topic: str, problem: Optional[str] = None, title: Optional
     """A help page with a picture (help_visuals), with what went wrong on
     top. Module level so tests can replace it."""
     _sync_help_theme()
-    return help_visuals.show_help(parent, topic, problem=problem, title=title, modal=modal)
+    return help_visuals.show_help(parent, topic, problem=i18n.local(problem), title=i18n.local(title), modal=modal)
 
 
 def open_guide(parent, start: Optional[str] = None):
@@ -252,11 +255,11 @@ def open_guide(parent, start: Optional[str] = None):
 
 
 def guide_button(on_click) -> "QPushButton":
-    btn = QPushButton("  Guide")
+    btn = QPushButton(tr("  Guide"))
     btn.setProperty("class", "BtnGhost")
     btn.setIcon(make_icon("help", 12, C["text"]))
     btn.setCursor(Qt.PointingHandCursor)
-    btn.setToolTip("How to set this up, with pictures")
+    btn.setToolTip(tr("How to set this up, with pictures"))
     btn.clicked.connect(on_click)
     return btn
 
@@ -1034,7 +1037,7 @@ def plain_letter_icon(name: str) -> QIcon:
         font.setPixelSize(int(px * 0.62))
         p.setFont(font)
         p.setPen(QColor("#f2f4f7"))
-        p.drawText(pix.rect(), Qt.AlignCenter, (name.strip()[:1] or "A").upper())
+        p.drawText(pix.rect(), Qt.AlignCenter, i18n.local(name.strip()[:1] or "A").upper())
         p.end()
         icon.addPixmap(pix)
     return icon
@@ -1045,7 +1048,7 @@ def name_icon_buttons(root: QWidget) -> None:
     accessible name, so a screen reader says "Close" instead of nothing."""
     for b in root.findChildren(QAbstractButton):
         if not b.text().strip() and not b.accessibleName() and b.toolTip():
-            b.setAccessibleName(b.toolTip())
+            b.setAccessibleName(i18n.local(b.toolTip()))
 
 
 def make_icon(name: str, size: int = 14, color: str = C["text"]) -> QIcon:
@@ -1137,7 +1140,7 @@ class Card(QFrame):
                 d.setProperty("class", "CardDot")
                 d.setFixedSize(6, 6)
                 hl.addWidget(d)
-            t = QLabel(title.upper())
+            t = QLabel(i18n.local(title).upper())
             t.setProperty("class", "CardTitle")
             hl.addWidget(t)
             hl.addStretch(1)
@@ -1173,21 +1176,21 @@ class KPI(QFrame):
         layout = QHBoxLayout(self)
         layout.setContentsMargins(10, 5, 10, 5)
         layout.setSpacing(8)
-        self._label = QLabel(label.upper())
+        self._label = QLabel(i18n.local(label).upper())
         self._label.setProperty("class", "StatLabel")
         self._value = QLabel(str(value))
         self._value.setProperty("class", "StatValue")
         layout.addWidget(self._label)
         layout.addStretch(1)
         layout.addWidget(self._value)
-        self.setToolTip(sub)
+        self.setToolTip(i18n.local(sub))
 
     def setValue(self, v) -> None:
         self._value.setText(str(v))
 
     def setLabel(self, label: str, sub: str = "") -> None:
-        self._label.setText(label.upper())
-        self.setToolTip(sub)
+        self._label.setText(i18n.local(label).upper())
+        self.setToolTip(i18n.local(sub))
 
 
 class ReadyChips(QWidget):
@@ -1202,7 +1205,7 @@ class ReadyChips(QWidget):
         self._layout = QHBoxLayout(self)
         self._layout.setContentsMargins(0, 0, 0, 0)
         self._layout.setSpacing(6)
-        cap = QLabel("READY TO START")
+        cap = QLabel(tr("READY TO START"))
         cap.setProperty("class", "ColHead")
         self._layout.addWidget(cap)
         self._layout.addStretch(1)
@@ -1228,7 +1231,7 @@ class ReadyChips(QWidget):
             chip = self.chips[key]
             mark = {"ok": "✓", "bad": "✗", "wait": "…"}.get(state, "")
             chip.setText(f"{mark} {label}")
-            chip.setToolTip(tip + ("" if state == "ok" else "\n(click to go there)"))
+            chip.setToolTip(tip + ("" if state == "ok" else N_("\n(click to go there)")))
             chip.setCursor(Qt.PointingHandCursor if state != "ok" else Qt.ArrowCursor)
             if chip.property("state") != state:
                 chip.setProperty("state", state)
@@ -1299,7 +1302,7 @@ class CoordPill(QFrame):
         layout.addWidget(self._label, 1)
         self.setMinimumWidth(0)
         self.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
-        self._coords_lbl = QLabel("not set")
+        self._coords_lbl = QLabel(tr("not set"))
         self._coords_lbl.setProperty("class", "CoordPillCoords")
         layout.addWidget(self._coords_lbl)
         self._clear_btn = QPushButton()
@@ -1308,7 +1311,7 @@ class CoordPill(QFrame):
         self._clear_btn.setFixedSize(20, 20)
         self._clear_btn.setStyleSheet("padding: 0; border: none;")
         self._clear_btn.setCursor(Qt.PointingHandCursor)
-        self._clear_btn.setToolTip("Clear this position")
+        self._clear_btn.setToolTip(tr("Clear this position"))
         self._clear_btn.clicked.connect(self._on_clear)
         layout.addWidget(self._clear_btn)
         self._update_label()
@@ -1331,8 +1334,9 @@ class CoordPill(QFrame):
     def _update_label(self) -> None:
         # Optional pills say so by their muted "not set" (a suffix would not
         # fit four pills in a row); a note ("for drops") is shown.
-        self._label.setText(self._base_label + (f" · {self._note}" if self._note else ""))
-        self._label.setToolTip("Optional" if self._optional and not self._note else self._note)
+        note = tr(self._note) if self._note else ""
+        self._label.setText(self._base_label + (f" · {note}" if note else ""))
+        self._label.setToolTip(tr("Optional") if self._optional and not note else note)
 
     def mousePressEvent(self, ev) -> None:
         if self._locked:
@@ -1354,14 +1358,14 @@ class CoordPill(QFrame):
             self._coords_lbl.setText(f"{x},{y}")
             self._coords_lbl.setStyleSheet(f"color: {C['green']};")
             self._set_icon("check", C["green"])
-            self.setToolTip("Click to capture it again; ✕ clears it")
+            self.setToolTip(tr("Click to capture it again; ✕ clears it"))
         else:
             self.setProperty("set", "false")
             color = C["red"] if not self._optional else C["text_mute"]
-            self._coords_lbl.setText("not set")
+            self._coords_lbl.setText(tr("not set"))
             self._coords_lbl.setStyleSheet(f"color: {color};")
             self._set_icon("target", color)
-            self.setToolTip("Click, then click this point in the game")
+            self.setToolTip(tr("Click, then click this point in the game"))
         self._clear_btn.setVisible(self._coords is not None and not self._capturing)
         if self._capturing:
             self.setCapturing(True)
@@ -1373,7 +1377,7 @@ class CoordPill(QFrame):
         self._capturing = capturing
         self.setProperty("capturing", "true" if capturing else "false")
         if capturing:
-            self._coords_lbl.setText("click in game…")
+            self._coords_lbl.setText(tr("click in game…"))
             self._coords_lbl.setStyleSheet(f"color: {C['orange']};")
             self._set_icon("target", C["orange"])
             self._clear_btn.setVisible(False)
@@ -1393,7 +1397,7 @@ class CoordPill(QFrame):
             effect.setOpacity(0.4)
             self.setGraphicsEffect(effect)
             if reason:
-                self.setToolTip(reason)
+                self.setToolTip(i18n.local(reason))
         else:
             self.setCursor(Qt.PointingHandCursor)
             self.setGraphicsEffect(None)
@@ -1434,7 +1438,7 @@ class Segmented(QWidget):
         layout.setSpacing(0)
         self._buttons: Dict[str, QPushButton] = {}
         for value_key, label in options:
-            b = QPushButton(label)
+            b = QPushButton(i18n.local(label))
             b.setProperty("class", "SegBtn")
             b.setCursor(Qt.PointingHandCursor)
             b.clicked.connect(lambda _, k=value_key: self._on(k))
@@ -1492,7 +1496,7 @@ class NoticeBar(QFrame):
         close.setFixedSize(24, 24)
         close.setStyleSheet("padding: 0;")
         close.setCursor(Qt.PointingHandCursor)
-        close.setToolTip("Dismiss")
+        close.setToolTip(tr("Dismiss"))
         close.clicked.connect(self.dismiss)
         layout.addWidget(close)
         self._key = ""
@@ -1501,6 +1505,7 @@ class NoticeBar(QFrame):
     def show_notice(self, key: str, text: str, kind: str = "warn", action: str = "") -> None:
         """The newest notice is shown; the one it covers comes back when
         this one is dismissed."""
+        text, action = i18n.local(text), i18n.local(action)
         self._queue = [q for q in self._queue if q[0] != key]
         if not self.isHidden() and self._key and self._key != key:
             self._queue.insert(0, (self._key, self.text.text(), self.property("kind") or "warn",
@@ -1513,11 +1518,11 @@ class NoticeBar(QFrame):
 
     def _show(self, key: str, text: str, kind: str, action: str) -> None:
         self._key = key
-        self.text.setText(text)
+        self.text.setText(i18n.local(text))
         self.setProperty("kind", kind)
         self.style().unpolish(self)
         self.style().polish(self)
-        self.action_btn.setText(action)
+        self.action_btn.setText(i18n.local(action))
         self.action_btn.setVisible(bool(action))
         self.setVisible(True)
 
@@ -1565,19 +1570,20 @@ class Header(QFrame):
         layout.addWidget(self.gif)
         self._load_monkey()
 
-        title = QLabel("Fishing Puzzle Player")
+        title = QLabel(tr("Fishing Puzzle Player"))
         title.setObjectName("HeaderTitle")
-        ver = QLabel(f"v{APP_VERSION}")
+        ver = QLabel(tr("v{app_version}", app_version=APP_VERSION))
         ver.setObjectName("HeaderVersion")
         layout.addWidget(title)
         layout.addWidget(ver)
         layout.addStretch(1)
 
-        self._discord_pill = QPushButton("DISCORD SUPPORT")
+        self._discord_pill = QPushButton(tr("DISCORD SUPPORT"))
         self._discord_pill.setObjectName("DiscordBtn")
         self._discord_pill.setFixedHeight(24)
         self._discord_pill.setCursor(Qt.PointingHandCursor)
-        self._discord_pill.setToolTip(f"Join the support server: {DISCORD_INVITE_URL}")
+        self._discord_pill.setToolTip(tr("Join the support server: {discord_invite_url}",
+                                         discord_invite_url=DISCORD_INVITE_URL))
         self._discord_pill.clicked.connect(
             lambda: QDesktopServices.openUrl(QUrl(DISCORD_INVITE_URL))
         )
@@ -1585,8 +1591,8 @@ class Header(QFrame):
         layout.addSpacing(4)
 
         for ico_name, slot, obj_name, tip in [
-            ("minus", self.minimize.emit, "TbBtn", "Minimize"),
-            ("x", self.close_window.emit, "TbClose", "Close (asks before stopping a running bot)"),
+            ("minus", self.minimize.emit, "TbBtn", N_("Minimize")),
+            ("x", self.close_window.emit, "TbClose", N_("Close (asks before stopping a running bot)")),
         ]:
             btn = QPushButton()
             btn.setIcon(make_icon(ico_name, 12, C["text_dim"]))
@@ -1595,7 +1601,7 @@ class Header(QFrame):
             btn.setProperty("class", obj_name)
             btn.setFixedSize(40, 44)
             btn.setCursor(Qt.PointingHandCursor)
-            btn.setToolTip(tip)
+            btn.setToolTip(i18n.local(tip))
             btn.clicked.connect(slot)
             layout.addWidget(btn)
 
@@ -1642,7 +1648,7 @@ class TabsBar(QFrame):
         self._icons: Dict[str, str] = {tab_id: icon for tab_id, icon, _ in items}
         self._active = items[0][0] if items else ""
         for tab_id, icon, label in items:
-            btn = QPushButton(f"  {label.upper()}")
+            btn = QPushButton(f"  {tr(label).upper()}")
             btn.setIcon(make_icon(icon, 13, C["text_mute"]))
             btn.setIconSize(QSize(13, 13))
             btn.setProperty("class", "TabBtn")
@@ -1660,9 +1666,9 @@ class TabsBar(QFrame):
             self.setActive(items[0][0])
 
     def setModeTag(self, mode: str) -> None:
-        self.mode_tag.setText(f"● {MODE_TAGS[mode]}")
-        self.mode_tag.setToolTip("The Fishing / Jigsaw tab and the Dashboard belong to this activity. "
-                                 "Switch with the buttons above.")
+        self.mode_tag.setText("● " + i18n.local(MODE_TAGS[mode]))
+        self.mode_tag.setToolTip(tr("The Fishing / Jigsaw tab and the Dashboard belong to this "
+                                    "activity. Switch with the buttons above."))
         if self.mode_tag.property("mode") != mode:
             self.mode_tag.setProperty("mode", mode)
             self.mode_tag.style().unpolish(self.mode_tag)
@@ -1723,19 +1729,19 @@ class ModeBar(QFrame):
         layout.setSpacing(8)
         self._buttons: Dict[str, QPushButton] = {}
         for mode, text, tip in (
-            (MODE_FISHING, "FISHBOT",
-             "Cast, play the fishing minigame and sort the catch"),
-            (MODE_JIGSAW, "JIGSAW PUZZLE SOLVER",
-             "Open fish puzzle crates and solve the Fishing Jigsaw boards"),
+            (MODE_FISHING, N_("FISHBOT"),
+             N_("Cast, play the fishing minigame and sort the catch")),
+            (MODE_JIGSAW, N_("JIGSAW PUZZLE SOLVER"),
+             N_("Open fish puzzle crates and solve the Fishing Jigsaw boards")),
         ):
-            btn = QPushButton(text)
+            btn = QPushButton(i18n.local(text))
             btn.setProperty("class", "ModeBtn")
             btn.setProperty("mode", mode)
             btn.setProperty("active", "false")
             btn.setMinimumWidth(170)
             btn.setFixedHeight(34)
             btn.setCursor(Qt.PointingHandCursor)
-            btn.setToolTip(tip + "\n\nWindows, inventory pages and Confirm are shared by both.")
+            btn.setToolTip(tr(tip) + "\n\n" + tr("Windows, inventory pages and Confirm are shared by both."))
             btn.clicked.connect(lambda _=False, m=mode: self._on_click(m))
             layout.addWidget(btn)
             self._buttons[mode] = btn
@@ -1822,16 +1828,18 @@ class ModeBar(QFrame):
             btn.style().unpolish(btn)
             btn.style().polish(btn)
         jig = self._mode == MODE_JIGSAW
-        self.wizard_btn.setText("  Jigsaw setup" if jig else "  Fishing setup")
+        self.wizard_btn.setText(tr("  Jigsaw setup") if jig else tr("  Fishing setup"))
         self.wizard_btn.setIcon(make_icon("wand", 12, C["text"]))
         self.wizard_btn.setToolTip(
-            f"Step-by-step setup for {MODE_NAMES[self._mode]}: windows, positions and options")
+            tr("Step-by-step setup for {mode_names}: windows, positions and options",
+               mode_names=MODE_NAMES[self._mode]))
         if self._running is not None:
             other = MODE_NAMES[MODE_JIGSAW if self._running == MODE_FISHING else MODE_FISHING]
-            self.hint.setText(f"{MODE_NAMES[self._running]} is running — stop it to switch to {other}.")
+            self.hint.setText(tr("{mode_names} is running — stop it to switch to {other}.",
+                                 mode_names=MODE_NAMES[self._running], other=other))
             self.hint.setProperty("class", "ModeHintLocked")
         else:
-            self.hint.setText(self.IDLE_HINT)
+            self.hint.setText(i18n.local(self.IDLE_HINT))
             self.hint.setProperty("class", "ModeHint")
         self.hint.style().unpolish(self.hint)
         self.hint.style().polish(self.hint)
@@ -1905,8 +1913,8 @@ class DashboardTab(QWidget):
     missing) — always in view. Below: the live numbers and the eight game
     window slots."""
 
-    REFRESH_TIP = "Look for game windows again (after starting a client)"
-    RESET_TIP = "Sets every window's bait count back to full (after you restocked bait)"
+    REFRESH_TIP = N_("Look for game windows again (after starting a client)")
+    RESET_TIP = N_("Sets every window's bait count back to full (after you restocked bait)")
 
     start_clicked = Signal()
     stop_clicked = Signal()   # pause/resume toggle (primary button when running)
@@ -1932,7 +1940,7 @@ class DashboardTab(QWidget):
         sl.setSpacing(8)
         top = QHBoxLayout()
         top.setSpacing(8)
-        self.start_btn = QPushButton("  START FISHING")
+        self.start_btn = QPushButton(tr("  START FISHING"))
         self.start_btn.setProperty("class", "BtnPrimary BtnLarge")
         self.start_btn.setCursor(Qt.PointingHandCursor)
         self.start_btn.setMinimumHeight(42)
@@ -1940,7 +1948,7 @@ class DashboardTab(QWidget):
         self.start_btn.clicked.connect(self._on_main)
         top.addWidget(self.start_btn, 0)
 
-        self.stop_btn = QPushButton("  STOP")
+        self.stop_btn = QPushButton(tr("  STOP"))
         self.stop_btn.setProperty("class", "BtnDanger BtnLarge")
         self.stop_btn.setIcon(make_icon("stop", 14, C["red"]))
         self.stop_btn.setCursor(Qt.PointingHandCursor)
@@ -1961,7 +1969,7 @@ class DashboardTab(QWidget):
         status_col.addWidget(self.status_big)
         status_col.addWidget(self.status_sub)
         top.addLayout(status_col, 1)
-        top.addLayout(self._kbd_row("F5", "pause / resume"))
+        top.addLayout(self._kbd_row("F5", tr("pause / resume")))
         sl.addLayout(top)
         self.ready_chips = ReadyChips()
         sl.addWidget(self.ready_chips)
@@ -1973,10 +1981,10 @@ class DashboardTab(QWidget):
         st = QHBoxLayout(stats)
         st.setContentsMargins(0, 0, 0, 0)
         st.setSpacing(8)
-        self.kpi_games = KPI("Games", "0")
-        self.kpi_active = KPI("Running", "0/0")
-        self.kpi_bait = KPI("Bait left", "0")
-        self.kpi_cap = KPI("Per window", "0")
+        self.kpi_games = KPI(tr("Games"), "0")
+        self.kpi_active = KPI(tr("Running"), "0/0")
+        self.kpi_bait = KPI(tr("Bait left"), "0")
+        self.kpi_cap = KPI(tr("Per window"), "0")
         for k in (self.kpi_games, self.kpi_active, self.kpi_bait, self.kpi_cap):
             st.addWidget(k, 1)
         layout.addWidget(stats)
@@ -1991,18 +1999,18 @@ class DashboardTab(QWidget):
         il.setContentsMargins(0, 0, 0, 0)
         il.setSpacing(10)
 
-        windows_card = Card("Game Windows")
-        self.refresh_btn = refresh_btn = QPushButton("  Refresh")
+        windows_card = Card(tr("Game Windows"))
+        self.refresh_btn = refresh_btn = QPushButton(tr("  Refresh"))
         refresh_btn.setProperty("class", "BtnGhost")
         refresh_btn.setIcon(make_icon("refresh", 12, C["text"]))
         refresh_btn.setCursor(Qt.PointingHandCursor)
-        refresh_btn.setToolTip(self.REFRESH_TIP)
+        refresh_btn.setToolTip(tr(self.REFRESH_TIP))
         refresh_btn.clicked.connect(self.refresh_windows.emit)
-        self.reset_btn = QPushButton("  Reset Bait")
+        self.reset_btn = QPushButton(tr("  Reset Bait"))
         self.reset_btn.setProperty("class", "BtnGhost")
         self.reset_btn.setIcon(make_icon("reset", 12, C["text"]))
         self.reset_btn.setCursor(Qt.PointingHandCursor)
-        self.reset_btn.setToolTip(self.RESET_TIP)
+        self.reset_btn.setToolTip(tr(self.RESET_TIP))
         self.reset_btn.clicked.connect(self.reset_bait.emit)
         windows_card.addAction(refresh_btn)
         windows_card.addAction(self.reset_btn)
@@ -2036,19 +2044,19 @@ class DashboardTab(QWidget):
         """Relabels the dashboard for the selected activity."""
         self._mode = mode
         if mode == MODE_JIGSAW:
-            self.kpi_games.setLabel("Crates", "Crates opened, all windows")
-            self.kpi_bait.setLabel("Boards", "Puzzle boards solved, all windows")
-            self.kpi_cap.setLabel("Solver", "The solver's move table (built once on this PC)")
-            names = ("Crates", "Boards", "Crates opened", "Puzzle boards completed")
+            self.kpi_games.setLabel(tr("Crates"), tr("Crates opened, all windows"))
+            self.kpi_bait.setLabel(tr("Boards"), tr("Puzzle boards solved, all windows"))
+            self.kpi_cap.setLabel(tr("Solver"), tr("The solver's move table (built once on this PC)"))
+            names = (N_("Crates"), N_("Boards"), N_("Crates opened"), N_("Puzzle boards completed"))
         else:
-            self.kpi_games.setLabel("Games", "Fishing minigames played, all windows")
-            self.kpi_bait.setLabel("Bait left", "Estimated bait left, all selected windows. The bot "
-                                   "counts it down per cast; it is not read from the game. "
-                                   "Reset Bait after restocking.")
-            self.kpi_cap.setLabel("Per window", "Bait per window when full: selected bait keys × "
-                                  "bait quantity (FISHING tab)")
-            names = ("Bait", "Games", "Estimated bait left (counted down per cast)", "Minigames played")
-        self.kpi_active.setLabel("Running", "Windows with a running bot / selected windows")
+            self.kpi_games.setLabel(tr("Games"), tr("Fishing minigames played, all windows"))
+            self.kpi_bait.setLabel(tr("Bait left"), tr("Estimated bait left, all selected windows. The bot "
+                                                   "counts it down per cast; it is not read from the "
+                                                   "game. Reset Bait after restocking."))
+            self.kpi_cap.setLabel(tr("Per window"), tr("Bait per window when full: selected bait keys × "
+                                                   "bait quantity (FISHING tab)"))
+            names = (N_("Bait"), N_("Games"), N_("Estimated bait left (counted down per cast)"), N_("Minigames played"))
+        self.kpi_active.setLabel(tr("Running"), tr("Windows with a running bot / selected windows"))
         for row in self.window_rows:
             row.setStatNames(*names)
         if not self._running:
@@ -2058,11 +2066,11 @@ class DashboardTab(QWidget):
         l = QHBoxLayout()
         l.setSpacing(6)
         l.setContentsMargins(0, 0, 0, 0)
-        kbd = QLabel(key)
+        kbd = QLabel(i18n.local(key))
         kbd.setProperty("class", "Kbd")
         kbd.setFixedHeight(22)
         kbd.setAlignment(Qt.AlignCenter)
-        txt = QLabel(text)
+        txt = QLabel(i18n.local(text))
         txt.setProperty("class", "Hint")
         l.addWidget(kbd)
         l.addWidget(txt)
@@ -2090,8 +2098,9 @@ class DashboardTab(QWidget):
         self.hard_stop.emit()
 
     def setStatus(self, big: str, sub: str = "", kind: str = "") -> None:
-        self.status_big.setText(big)
-        self.status_sub.setText(sub)
+        big, sub = i18n.local(big), i18n.local(sub)
+        self.status_big.setText(i18n.local(big))
+        self.status_sub.setText(i18n.local(sub))
         self.status_sub.setVisible(bool(sub))
         if self.status_big.property("kind") != kind:
             self.status_big.setProperty("kind", kind)
@@ -2099,7 +2108,7 @@ class DashboardTab(QWidget):
             self.status_big.style().polish(self.status_big)
 
     def _restyle_start(self, text: str, icon: str) -> None:
-        self.start_btn.setText(text)
+        self.start_btn.setText(i18n.local(text))
         self.start_btn.setIcon(make_icon(icon, 14, C["on_accent"]))
         self.start_btn.style().unpolish(self.start_btn)
         self.start_btn.style().polish(self.start_btn)
@@ -2112,17 +2121,17 @@ class DashboardTab(QWidget):
         # A rebuilt list drops the selection of a window that closed or was
         # renamed: its row would show EMPTY while its bot still runs.
         self.refresh_btn.setEnabled(not running)
-        later = "\n\nAvailable when the bots are stopped." if running else ""
-        self.refresh_btn.setToolTip(self.REFRESH_TIP + later)
+        later = "\n\n" + tr("Available when the bots are stopped.") if running else ""
+        self.refresh_btn.setToolTip(tr(self.REFRESH_TIP) + later)
         self._sync_reset_btn()
         if running:
-            self._restyle_start("  PAUSE", "pause")
+            self._restyle_start(tr("  PAUSE"), "pause")
         else:
-            self._restyle_start("  START JIGSAW" if self._mode == MODE_JIGSAW else "  START FISHING", "play")
+            self._restyle_start(tr("  START JIGSAW") if self._mode == MODE_JIGSAW else tr("  START FISHING"), "play")
 
     def setPaused(self, paused: bool) -> None:
         self._paused = paused
-        self._restyle_start("  RESUME" if paused else "  PAUSE", "play" if paused else "pause")
+        self._restyle_start(tr("  RESUME") if paused else tr("  PAUSE"), "play" if paused else "pause")
         self._sync_reset_btn()
 
     def _sync_reset_btn(self) -> None:
@@ -2130,7 +2139,7 @@ class DashboardTab(QWidget):
         what the pause is for); not while the bots are clicking."""
         clicking = self._running and not self._paused
         self.reset_btn.setEnabled(not clicking)
-        self.reset_btn.setToolTip(self.RESET_TIP + ("\n\nPause or stop the bots first." if clicking else ""))
+        self.reset_btn.setToolTip(tr(self.RESET_TIP) + ("\n\n" + tr("Pause or stop the bots first.") if clicking else ""))
 
     def recolor(self) -> None:
         """Re-renders the accent-colored icons after an accent change."""
@@ -2217,7 +2226,7 @@ class WindowRow(QFrame):
         layout.setContentsMargins(6, 2, 6, 2)
         layout.setSpacing(6)
 
-        self.num_label = QLabel(f"W{index + 1:02d}")
+        self.num_label = QLabel(tr("W{value:02d}", value=index + 1))
         self.num_label.setProperty("class", "WinNum")
         self.num_label.setFixedWidth(28)
         layout.addWidget(self.num_label)
@@ -2227,25 +2236,31 @@ class WindowRow(QFrame):
         self.combo.setMinimumWidth(150)
         self.combo.setMaximumWidth(260)
         self.combo.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Fixed)
-        self.combo.addItem("— select window —", "")
+        self.combo.addItem(tr("— select window —"), "")
         self.combo.currentIndexChanged.connect(self._on_combo)
         layout.addWidget(self.combo, 0)
 
-        self.pill = Pill("EMPTY", "idle")
-        self.pill.setFixedWidth(88)
+        self.pill = Pill(tr("EMPTY"), "idle")
+        # Same width in every row, wide enough for the longest state in
+        # this language (88 px fits the English ones).
+        self.pill.ensurePolished()
+        fm = self.pill.fontMetrics()
+        widest = max(fm.horizontalAdvance("● " + tr(t)) for t in (
+            N_("RUNNING"), N_("STOPPED"), N_("PAUSED"), N_("NOT OPEN"), N_("SELECTED"), N_("EMPTY")))
+        self.pill.setFixedWidth(max(88, widest + 24))
         layout.addWidget(self.pill, 0)
 
-        self.bait_lbl = QLabel("Bait ---")
+        self.bait_lbl = QLabel(tr("Bait ---"))
         self.bait_lbl.setProperty("class", "RowStat")
         self.bait_lbl.setAlignment(Qt.AlignLeft | Qt.AlignVCenter)
         self.bait_lbl.setMinimumWidth(78)
         layout.addWidget(self.bait_lbl)
 
-        self.games_lbl = QLabel("Games 0")
+        self.games_lbl = QLabel(tr("Games 0"))
         self.games_lbl.setProperty("class", "RowStat")
         self.games_lbl.setAlignment(Qt.AlignLeft | Qt.AlignVCenter)
         self.games_lbl.setMinimumWidth(70)
-        self._stat_names = ("Bait", "Games")
+        self._stat_names = (N_("Bait"), N_("Games"))
         layout.addWidget(self.games_lbl)
 
         # Latest message of this window's bot; after a stop, why it stopped.
@@ -2262,7 +2277,9 @@ class WindowRow(QFrame):
         """The window this slot is saved with (even while it is not open)."""
         self._remembered = name or ""
         if self._remembered and not self.selectedWindow():
-            self.combo.setToolTip(f"Saved: '{self._remembered}' — not open right now (Refresh after starting it)")
+            self.combo.setToolTip(tr("Saved: '{remembered}' — not open right now (Refresh after "
+                                     "starting it)",
+                                     remembered=self._remembered))
         else:
             self.combo.setToolTip("")
 
@@ -2273,9 +2290,9 @@ class WindowRow(QFrame):
         prev = self.combo.currentData()
         self.combo.blockSignals(True)
         self.combo.clear()
-        self.combo.addItem("— select window —", "")
+        self.combo.addItem(tr("— select window —"), "")
         for w in windows:
-            self.combo.addItem(w, w)
+            self.combo.addItem(i18n.local(w), w)
         # Restore previous selection if still present
         if prev:
             for i in range(self.combo.count()):
@@ -2295,7 +2312,7 @@ class WindowRow(QFrame):
             name = self.combo.itemData(i)
             used = name in taken and name != mine
             item.setEnabled(not used)
-            item.setToolTip("Already used by another window slot" if used else "")
+            item.setToolTip(tr("Already used by another window slot") if used else "")
 
     def setSelectedWindow(self, name: str) -> None:
         for i in range(self.combo.count()):
@@ -2307,7 +2324,7 @@ class WindowRow(QFrame):
         return self.combo.currentData() or ""
 
     def setStatus(self, kind: str, text: str) -> None:
-        self.pill.setText("● " + text)
+        self.pill.setText("● " + i18n.local(text))
         self.pill.setKind(kind)
         active = (kind == "active")
         self.setProperty("active", "true" if active else "false")
@@ -2319,9 +2336,9 @@ class WindowRow(QFrame):
 
     def setStatNames(self, first: str, second: str, tip_first: str = "", tip_second: str = "") -> None:
         """Names of the two counters: Bait / Games (fishing) or Crates / Boards (jigsaw)."""
-        self._stat_names = (first, second)
-        self.bait_lbl.setToolTip(tip_first)
-        self.games_lbl.setToolTip(tip_second)
+        self._stat_names = (i18n.local(first), i18n.local(second))
+        self.bait_lbl.setToolTip(i18n.local(tip_first))
+        self.games_lbl.setToolTip(i18n.local(tip_second))
 
     def setBait(self, val) -> None:
         """First counter (bait left, or crates opened in Jigsaw mode)."""
@@ -2345,8 +2362,9 @@ class WindowRow(QFrame):
         if lock is not None:
             self._msg_locked = lock
         self._msg_topic = topic
-        self.msg_lbl.setText(text)
-        self.msg_lbl.setToolTip(f"{text}\n\nClick for help." if topic and text else text)
+        text = i18n.local(text)
+        self.msg_lbl.setText(i18n.local(text))
+        self.msg_lbl.setToolTip(tr("{text}\n\nClick for help.", text=text) if topic and text else text)
         self.msg_lbl.setCursor(Qt.PointingHandCursor if topic else Qt.ArrowCursor)
         if self.msg_lbl.property("kind") != kind:
             self.msg_lbl.setProperty("kind", kind)
@@ -2394,7 +2412,7 @@ class InventoryTab(QWidget):
         self.capture_text.setProperty("class", "NoticeText")
         self.capture_text.setWordWrap(True)
         cb.addWidget(self.capture_text, 1)
-        cancel = QPushButton("Cancel")
+        cancel = QPushButton(tr("Cancel"))
         cancel.setProperty("class", "BtnGhost")
         cancel.setCursor(Qt.PointingHandCursor)
         cancel.clicked.connect(self.cancel_capture.emit)
@@ -2403,8 +2421,8 @@ class InventoryTab(QWidget):
         layout.addWidget(self.capture_banner)
 
         # --- Inventory pages ---
-        pages_card = Card("Inventory Page Tabs")
-        self.guide_btn = QPushButton("  Guide")
+        pages_card = Card(tr("Inventory Page Tabs"))
+        self.guide_btn = QPushButton(tr("  Guide"))
         self.guide_btn.setProperty("class", "BtnGhost")
         self.guide_btn.setIcon(make_icon("help", 12, C["text"]))
         self.guide_btn.setCursor(Qt.PointingHandCursor)
@@ -2419,7 +2437,7 @@ class InventoryTab(QWidget):
             row.setSpacing(8)
             for n in page_row:
                 key = f"page{n}"
-                pill = CoordPill(f"Page {n}", optional=(n > 1))
+                pill = CoordPill(tr("Page {n}", n=n), optional=(n > 1))
                 pill.clicked.connect(lambda k=key: self._on_pill_clicked(k))
                 pill.unset_requested.connect(lambda k=key: self.unset_coord.emit(k))
                 self.coord_pills[key] = pill
@@ -2428,13 +2446,13 @@ class InventoryTab(QWidget):
         layout.addWidget(pages_card)
 
         # --- Action coords ---
-        action_card = Card("Action Points")
+        action_card = Card(tr("Action Points"))
         self.action_guide_btn = guide_button(lambda: open_guide(self, "drop_confirm"))
         action_card.addAction(self.action_guide_btn)
         action_row = QHBoxLayout()
         action_row.setSpacing(8)
-        for label, key in [("Drop / Sell", "drop"), ("Confirm", "confirm"), ("Spare Armor", "armor")]:
-            pill = CoordPill(label, optional=True)
+        for label, key in [(N_("Drop / Sell"), "drop"), (N_("Confirm"), "confirm"), (N_("Spare Armor"), "armor")]:
+            pill = CoordPill(i18n.local(label), optional=True)
             pill.clicked.connect(lambda k=key: self._on_pill_clicked(k))
             pill.unset_requested.connect(lambda k=key: self.unset_coord.emit(k))
             self.coord_pills[key] = pill
@@ -2458,35 +2476,35 @@ class InventoryTab(QWidget):
         crates and checks that the inventory has room."""
         self._mode = mode
         fishing = mode != MODE_JIGSAW
-        self.coord_pills["confirm"].setOptional(fishing, "for drops" if fishing else "")
+        self.coord_pills["confirm"].setOptional(fishing, N_("for drops") if fishing else "")
         self.coord_pills["page1"].setOptional(False)
         if fishing:
             self.pages_hint.setText(
-                "Click a page, then that inventory tab (I, II, …) in the game. Page 1 is required; set "
-                "the further pages your client has, in order.")
+                tr("Click a page, then that inventory tab (I, II, …) in the game. Page 1 is required; "
+                   "set the further pages your client has, in order."))
         else:
             self.pages_hint.setText(
-                "Click a page, then that inventory tab (I, II, …) in the game. Page 1 is required; set "
-                "the further pages your client has, in order. The solver searches them for crates and "
-                "does not play while every page is full.")
+                tr("Click a page, then that inventory tab (I, II, …) in the game. Page 1 is required; "
+                   "set the further pages your client has, in order. The solver searches them for "
+                   "crates and does not play while every page is full."))
         if fishing:
             self.action_hint.setText(
-                "Confirm is the Yes button of the game's drop dialog: needed when fish are set to drop. "
-                "Spare Armor is for Armor quick skip.")
+                tr("Confirm is the Yes button of the game's drop dialog: needed when fish are set to "
+                   "drop. Spare Armor is for Armor quick skip."))
         else:
             self.action_hint.setText(
-                "Jigsaw uses Confirm to accept the 'open the crate?' dialog. Drop / Sell and Spare Armor "
-                "are Fishing only.")
+                tr("Jigsaw uses Confirm to accept the 'open the crate?' dialog. Drop / Sell and Spare "
+                   "Armor are Fishing only."))
         self._apply_locks()
 
     def _apply_locks(self) -> None:
         fishing = self._mode != MODE_JIGSAW
-        running = "Stop the bot to change positions."
+        running = tr("Stop the bot to change positions.")
         for key, pill in self.coord_pills.items():
             if self._disabled:
-                pill.setLocked(True, running)
+                pill.setLocked(True, i18n.local(running))
             elif key in self.FISHING_ONLY and not fishing:
-                pill.setLocked(True, "Fishing only — not used by the Jigsaw solver.")
+                pill.setLocked(True, tr("Fishing only — not used by the Jigsaw solver."))
             else:
                 pill.setLocked(False)
 
@@ -2505,7 +2523,7 @@ class InventoryTab(QWidget):
     def setCapturing(self, key: Optional[str], text: str = "") -> None:
         for k, p in self.coord_pills.items():
             p.setCapturing(k == key)
-        self.capture_text.setText(text)
+        self.capture_text.setText(i18n.local(text))
         self.capture_banner.setVisible(bool(key))
 
     def setDisabled(self, disabled: bool) -> None:
@@ -2560,13 +2578,13 @@ class SettingsTab(QWidget):
         fishing_layout.setSpacing(10)
 
         # --- Bot behavior ---
-        bb = Card("Bot Behavior")
+        bb = Card(tr("Bot Behavior"))
         grid = QHBoxLayout()
         grid.setSpacing(14)
         # Left col: checks
         left = QVBoxLayout()
         left.setSpacing(10)
-        self.classic_check = QCheckBox("Classic Fishing (no minigame)")
+        self.classic_check = QCheckBox(tr("Classic Fishing (no minigame)"))
         self.classic_check.toggled.connect(self._on_changed)
         left.addWidget(self.classic_check)
 
@@ -2574,13 +2592,13 @@ class SettingsTab(QWidget):
         crow = QHBoxLayout(self.classic_delay_row)
         crow.setContentsMargins(22, 0, 0, 0)
         crow.setSpacing(6)
-        crow.addWidget(self._mono_label("Delay"))
+        crow.addWidget(self._mono_label(tr("Delay")))
         self.classic_delay_input = QLineEdit("3.0")
         self.classic_delay_input.setFixedWidth(60)
         delay_val = QDoubleValidator(0.5, 60.0, 2, self.classic_delay_input)
         delay_val.setNotation(QDoubleValidator.StandardNotation)
         self.classic_delay_input.setValidator(delay_val)
-        self.classic_delay_input.setToolTip("Seconds to wait for a bite in classic fishing (0.5 – 60)")
+        self.classic_delay_input.setToolTip(tr("Seconds to wait for a bite in classic fishing (0.5 – 60)"))
         self.classic_delay_input.editingFinished.connect(self._on_changed)
         crow.addWidget(self.classic_delay_input)
         crow.addWidget(self._mono_label("sec", color=C["text_mute"]))
@@ -2589,22 +2607,22 @@ class SettingsTab(QWidget):
         left.addWidget(self.classic_delay_row)
         self.classic_check.toggled.connect(self.classic_delay_row.setVisible)
 
-        self.human_check = QCheckBox("Human-like mouse timing")
+        self.human_check = QCheckBox(tr("Human-like mouse timing"))
         self.human_check.setToolTip(
-            "Varies the reaction time and mouse movement like a person would (Timing Settings → "
-            "Click Rhythm), instead of reacting at machine speed.")
+            tr("Varies the reaction time and mouse movement like a person would (Timing Settings → "
+               "Click Rhythm), instead of reacting at machine speed."))
         self.human_check.toggled.connect(self._on_changed)
         left.addWidget(self.human_check)
-        self.sound_check = QCheckBox("Sound alert when all windows are out of bait")
+        self.sound_check = QCheckBox(tr("Sound alert when all windows are out of bait"))
         self.sound_check.toggled.connect(self._on_changed)
         left.addWidget(self.sound_check)
         
         # Timing Settings button
-        self.timing_btn = QPushButton("  Timing Settings")
+        self.timing_btn = QPushButton(tr("  Timing Settings"))
         self.timing_btn.setProperty("class", "Btn")
         self.timing_btn.setIcon(make_icon("settings", 12, C["text"]))
         self.timing_btn.setCursor(Qt.PointingHandCursor)
-        self.timing_btn.setMaximumWidth(180)
+        self.timing_btn.setSizePolicy(QSizePolicy.Maximum, QSizePolicy.Fixed)
         self.timing_btn.clicked.connect(self.open_timing.emit)
         left.addWidget(self.timing_btn)
         
@@ -2615,7 +2633,7 @@ class SettingsTab(QWidget):
         # Right col: bait keys with quantity
         right = QVBoxLayout()
         right.setSpacing(12)
-        bk_label = QLabel("BAIT KEYS")
+        bk_label = QLabel(tr("BAIT KEYS"))
         bk_label.setStyleSheet(
             f"font-family: {MONO}; font-size: 11px; color: {C['text_mute']}; "
             f"letter-spacing: 1px;"
@@ -2628,7 +2646,7 @@ class SettingsTab(QWidget):
         self.bait_checks: Dict[str, QCheckBox] = {}
         for i, k in enumerate(self.BAIT_KEYS):
             row, col = i // 4, i % 4
-            cb = QCheckBox(k)
+            cb = QCheckBox(i18n.local(k))
             cb.toggled.connect(self._on_changed)
             self.bait_checks[k] = cb
             self.bait_key_grid.addWidget(cb, row, col)
@@ -2637,15 +2655,16 @@ class SettingsTab(QWidget):
         # Single quantity input
         qty_row = QHBoxLayout()
         qty_row.setSpacing(8)
-        qty_lbl = QLabel("Bait Quantity per key")
+        qty_lbl = QLabel(tr("Bait Quantity per key"))
         qty_lbl.setStyleSheet(f"color: {C['text']}; font-family: {MONO}; font-size: 12px;")
         qty_row.addWidget(qty_lbl)
         self.bait_qty_input = QLineEdit("200")
         self.bait_qty_input.setFixedWidth(70)
         self.bait_qty_input.setAlignment(Qt.AlignRight)
         self.bait_qty_input.setValidator(QIntValidator(1, 100000, self.bait_qty_input))
-        self.bait_qty_input.setToolTip("How many bait each selected key holds (1 – 100000). The bot "
-                                       "counts bait down per cast; Reset Bait on the Dashboard refills it.")
+        self.bait_qty_input.setToolTip(tr("How many bait each selected key holds (1 – 100000). The bot "
+                                          "counts bait down per cast; Reset Bait on the Dashboard "
+                                          "refills it."))
         self.bait_qty_input.editingFinished.connect(self._on_changed)
         qty_row.addWidget(self.bait_qty_input)
         qty_row.addStretch(1)
@@ -2655,13 +2674,13 @@ class SettingsTab(QWidget):
         keys_row = QHBoxLayout()
         keys_row.setSpacing(8)
         self.cast_key_combo = self._key_combo(self.CAST_KEYS,
-                                              "The key that casts and reels in (Space in most clients)")
+                                              tr("The key that casts and reels in (Space in most clients)"))
         self.mount_key_combo = self._key_combo(self.MOUNT_KEYS,
-                                               "The key that mounts and dismounts with Ctrl (G in most "
-                                               "clients). Used by Quick Skip: Horse.")
+                                               tr("The key that mounts and dismounts with Ctrl (G in "
+                                                  "most clients). Used by Quick Skip: Horse."))
         self.mount_key_combo.currentIndexChanged.connect(self._update_qs_desc)
-        for text, combo in (("Cast key", self.cast_key_combo), ("Mount key  Ctrl +", self.mount_key_combo)):
-            lbl = QLabel(text)
+        for text, combo in ((N_("Cast key"), self.cast_key_combo), (N_("Mount key  Ctrl +"), self.mount_key_combo)):
+            lbl = QLabel(i18n.local(text))
             lbl.setStyleSheet(f"color: {C['text']}; font-family: {MONO}; font-size: 12px;")
             keys_row.addWidget(lbl)
             keys_row.addWidget(combo)
@@ -2675,16 +2694,16 @@ class SettingsTab(QWidget):
         fishing_layout.addWidget(bb)
 
         # --- Quick Skip ---
-        qs = Card("Quick Skip")
-        self.qs_enable = QCheckBox("Enable")
+        qs = Card(tr("Quick Skip"))
+        self.qs_enable = QCheckBox(tr("Enable"))
         self.qs_enable.toggled.connect(self._on_qs_enable)
         qs.addAction(self.qs_enable)
         qs_row = QHBoxLayout()
         qs_row.setSpacing(16)
         modes = QHBoxLayout()
         modes.setSpacing(14)
-        self.qs_horse = QCheckBox("Horse")
-        self.qs_armor = QCheckBox("Armor")
+        self.qs_horse = QCheckBox(tr("Horse"))
+        self.qs_armor = QCheckBox(tr("Armor"))
         for cb in (self.qs_horse, self.qs_armor):
             cb.toggled.connect(self._on_qs_mode)
         modes.addWidget(self.qs_horse)
@@ -2702,23 +2721,23 @@ class SettingsTab(QWidget):
         fishing_layout.addWidget(qs)
 
         # --- Automatic fish handling ---
-        auto_card = Card("Automatic Fish Handling")
-        self.auto_check = QCheckBox("Enable")
+        auto_card = Card(tr("Automatic Fish Handling"))
+        self.auto_check = QCheckBox(tr("Enable"))
         self.auto_check.toggled.connect(self.auto_fish_toggled.emit)
         auto_card.addAction(self.auto_check)
         body = QHBoxLayout()
         body.setSpacing(12)
         desc = QLabel()
         desc.setText(
-            f"After each catch: <span style='color:{C['green']};'>keep</span>, "
-            f"<span style='color:{C['red']};'>drop/sell</span> or "
-            f"<span style='color:{C['blue']};'>open</span> each fish, and keep or drop each item. "
-            f"Dropping needs Confirm (Positions tab)."
+            tr("After each catch: <span style='color:{c};'>keep</span>, <span "
+               "style='color:{c2};'>drop/sell</span> or <span style='color:{c3};'>open</span> each "
+               "fish, and keep or drop each item. Dropping needs Confirm (Positions tab).",
+               c=C['green'], c2=C['red'], c3=C['blue'])
         )
         desc.setTextFormat(Qt.RichText)
         desc.setWordWrap(True)
         desc.setProperty("class", "HintDim")
-        self.configure_fish_btn = QPushButton("  Configure Fish and Items")
+        self.configure_fish_btn = QPushButton(tr("  Configure Fish and Items"))
         self.configure_fish_btn.setProperty("class", "Btn")
         self.configure_fish_btn.setIcon(make_icon("fish", 14, C["text"]))
         self.configure_fish_btn.setCursor(Qt.PointingHandCursor)
@@ -2729,30 +2748,32 @@ class SettingsTab(QWidget):
         fishing_layout.addWidget(auto_card)
 
         # --- Golden Tuna (official and some private servers) ---
-        gt = Card("Golden Tuna")
+        gt = Card(tr("Golden Tuna"))
         gt.setToolTip(
-            "After a won minigame the Golden Tuna can open a dialog with three answers. The bot "
-            "answers it and clicks OK on the page that follows, then fishes on. It recognizes the "
-            "dialog by its shape (black bars, board, answer bars), not its text, so it works in "
-            "every language. On servers without it nothing happens.")
+            tr("After a won minigame the Golden Tuna can open a dialog with three answers. The bot "
+               "answers it and clicks OK on the page that follows, then fishes on. It recognizes the "
+               "dialog by its shape (black bars, board, answer bars), not its text, so it works in "
+               "every language. On servers without it nothing happens."))
         gt_row = QHBoxLayout()
         gt_row.setSpacing(10)
-        gt_lbl = QLabel("Answer")
+        gt_lbl = QLabel(tr("Answer"))
         gt_lbl.setStyleSheet(f"color: {C['text']}; font-family: {MONO}; font-size: 12px;")
         gt_row.addWidget(gt_lbl)
         self.tuna_choice_combo = QComboBox()
         for i, (text, tip) in enumerate((
-                ("1. Let it go", "A buff for rare fish (60 min) or a short slow-down"),
-                ("2. Cut it open", "A random item: clam, pearl, Kelpie chest or a rod (30 days)"),
-                ("3. Use it for bait", "A stronger buff for rare fish for 5 minutes"))):
-            self.tuna_choice_combo.addItem(text, i)
+                (N_("1. Let it go"), N_("A buff for rare fish (60 min) or a short slow-down")),
+                (N_("2. Cut it open"), N_("A random item: clam, pearl, Kelpie chest or a rod (30 days)")),
+                (N_("3. Use it for bait"), N_("A stronger buff for rare fish for 5 minutes")))):
+            self.tuna_choice_combo.addItem(i18n.local(text), i)
             self.tuna_choice_combo.setItemData(i, tip, Qt.ToolTipRole)
-        self.tuna_choice_combo.setToolTip("Which of the three answers the bot clicks. They are counted "
-                                          "from the top, so the client's language does not matter.")
+        self.tuna_choice_combo.setToolTip(tr("Which of the three answers the bot clicks. They are "
+                                             "counted from the top, so the client's language does not "
+                                             "matter."))
         self.tuna_choice_combo.currentIndexChanged.connect(self._on_changed)
         gt_row.addWidget(self.tuna_choice_combo)
-        self.tuna_desc = QLabel("Answered automatically when the dialog opens (servers without it are "
-                                "not affected). The bars are counted from the top, so any language works.")
+        self.tuna_desc = QLabel(tr("Answered automatically when the dialog opens (servers without it "
+                                   "are not affected). The bars are counted from the top, so any "
+                                   "language works."))
         self.tuna_desc.setWordWrap(True)
         self.tuna_desc.setStyleSheet(
             f"color: {C['text_mute']}; font-family: {MONO}; font-size: 11px; "
@@ -2762,41 +2783,55 @@ class SettingsTab(QWidget):
         gt.body_layout.addLayout(gt_row)
         fishing_layout.addWidget(gt)
 
-        self.window_capture_check = QCheckBox("Per-window capture (game windows may overlap)")
+        self.window_capture_check = QCheckBox(tr("Per-window capture (game windows may overlap)"))
         self.window_capture_check.setToolTip(
-            "Reads each game window directly instead of copying the screen, so windows can "
-            "cover each other. Used only after it has been checked against the screen; "
-            "clients that block it fall back to screen capture automatically."
+            tr("Reads each game window directly instead of copying the screen, so windows can cover "
+               "each other. Used only after it has been checked against the screen; clients that block "
+               "it fall back to screen capture automatically.")
         )
         self.window_capture_check.toggled.connect(self._on_changed)
         fishing_layout.addStretch(1)
 
         # --- Screen capture + input (both activities) ---
-        sc = Card("Screen Capture & Input")
+        sc = Card(tr("Screen Capture & Input"))
         sc.body_layout.addWidget(self.window_capture_check)
-        self.pause_sound_check = QCheckBox("Chime on pause / resume (F5)")
+        self.pause_sound_check = QCheckBox(tr("Chime on pause / resume (F5)"))
         self.pause_sound_check.setToolTip(
-            "A short falling chime when the bots pause and a rising one when they resume, so F5 is "
-            "confirmed while the game window is in front.")
+            tr("A short falling chime when the bots pause and a rising one when they resume, so F5 is "
+               "confirmed while the game window is in front."))
         self.pause_sound_check.toggled.connect(self._on_changed)
         sc.body_layout.addWidget(self.pause_sound_check)
-        self.input_label = self._mono_label("Input method: —", color=C["text_mute"])
+        self.problem_alert_check = QCheckBox(tr("Alert when a window stops or pauses on a problem"))
+        self.problem_alert_check.setToolTip(
+            tr("An alarm sound and a desktop notification when a window stops or pauses by itself (a "
+               "dialog, the game screen gone, drops failing, ...), so you notice it while away from the "
+               "PC."))
+        self.problem_alert_check.toggled.connect(self._on_changed)
+        sc.body_layout.addWidget(self.problem_alert_check)
+        self.mouse_pause_check = QCheckBox(tr("Pause everything when I move the mouse"))
+        self.mouse_pause_check.setToolTip(
+            tr("When you use the mouse for about 2 seconds while the bots run, every window pauses "
+               "(F5 resumes). A short bump is ignored: the bot puts the cursor back. No click ever lands "
+               "where your cursor is instead of where the bot aimed. Also waits while you hold Shift or Alt."))
+        self.mouse_pause_check.toggled.connect(self._on_changed)
+        sc.body_layout.addWidget(self.mouse_pause_check)
+        self.input_label = self._mono_label(tr("Input method: —"), color=C["text_mute"])
         sc.body_layout.addWidget(self.input_label)
         layout.addWidget(sc)
         self._capture_backend = "auto"
 
         # --- Profiles ---
-        pr = Card("Profiles & Presets")
+        pr = Card(tr("Profiles & Presets"))
         pr_row = QHBoxLayout()
         pr_row.setSpacing(8)
-        pr_row.addWidget(self._mono_label("Whole configuration as a file"), 1)
-        self.profile_load_btn = QPushButton("  Load")
+        pr_row.addWidget(self._mono_label(tr("Whole configuration as a file")), 1)
+        self.profile_load_btn = QPushButton(tr("  Load"))
         self.profile_load_btn.setProperty("class", "Btn")
         self.profile_load_btn.setIcon(make_icon("folder", 12, C["text"]))
         self.profile_load_btn.setCursor(Qt.PointingHandCursor)
         self.profile_load_btn.clicked.connect(self._profile_load)
         pr_row.addWidget(self.profile_load_btn)
-        self.profile_save_btn = QPushButton("  Save As…")
+        self.profile_save_btn = QPushButton(tr("  Save As…"))
         self.profile_save_btn.setProperty("class", "Btn")
         self.profile_save_btn.setIcon(make_icon("save", 12, C["text"]))
         self.profile_save_btn.setCursor(Qt.PointingHandCursor)
@@ -2804,21 +2839,20 @@ class SettingsTab(QWidget):
         pr_row.addWidget(self.profile_save_btn)
         pr.body_layout.addLayout(pr_row)
         pr_hint = QLabel(
-            "Profiles store coordinates, fish actions, bait keys and timing. "
-            "Loading one replaces the current settings."
+            tr("Profiles store coordinates, fish actions, bait keys and timing. Loading one replaces "
+               "the current settings.")
         )
         pr_hint.setProperty("class", "Hint")
         pr.body_layout.addWidget(pr_hint)
         layout.addWidget(pr)
 
         # --- Diagnostics ---
-        dg = Card("Diagnostics")
+        dg = Card(tr("Diagnostics"))
         self.diag_warning = WrapLabel(
-            "FOR SUPPORT AND TROUBLESHOOTING ONLY\n"
-            "Only turn these on if you know what you are doing, or support asked you to. "
-            "Otherwise, do not change these settings. They make the bot slower and write "
-            "large files to disk. The recording also captures everything shown in the game "
-            "windows, including chat and character names.")
+            tr("FOR SUPPORT AND TROUBLESHOOTING ONLY\nOnly turn these on if you know what you are doing, "
+               "or support asked you to. Otherwise, do not change these settings. They make the bot "
+               "slower and write large files to disk. The recording also captures everything shown in "
+               "the game windows, including chat and character names."))
         self.diag_warning.setWordWrap(True)
         # The border sits on a frame around the label: CSS padding on a
         # word-wrapped label makes Qt cut off its last line
@@ -2837,36 +2871,35 @@ class SettingsTab(QWidget):
         dg.body_layout.addWidget(warn_box)
         dg_row = QHBoxLayout()
         dg_row.setSpacing(14)
-        self.diag_check = QCheckBox("Diagnostic log")
+        self.diag_check = QCheckBox(tr("Diagnostic log"))
         self.diag_check.setToolTip(
-            "Records everything the bot does, sees and decides (plus screenshots of the game "
-            "window when something is not found) into one .zip per run. Turn it on, reproduce "
-            "the problem, then send the newest .zip from the log folder to support."
+            tr("Records everything the bot does, sees and decides (plus screenshots of the game window "
+               "when something is not found) into one .zip per run. Turn it on, reproduce the problem, "
+               "then send the newest .zip from the log folder to support.")
         )
         self.diag_check.toggled.connect(self._on_changed)
         dg_row.addWidget(self.diag_check)
         dg_row.addStretch(1)
-        self.diag_show_btn = QPushButton("  Show log")
+        self.diag_show_btn = QPushButton(tr("  Show log"))
         self.diag_show_btn.setProperty("class", "Btn")
         self.diag_show_btn.setIcon(make_icon("settings", 12, C["text"]))
         self.diag_show_btn.setCursor(Qt.PointingHandCursor)
         self.diag_show_btn.clicked.connect(self.show_log.emit)
         dg_row.addWidget(self.diag_show_btn)
-        self.diag_open_btn = QPushButton("  Open log folder")
+        self.diag_open_btn = QPushButton(tr("  Open log folder"))
         self.diag_open_btn.setProperty("class", "Btn")
         self.diag_open_btn.setIcon(make_icon("folder", 12, C["text"]))
         self.diag_open_btn.setCursor(Qt.PointingHandCursor)
         self.diag_open_btn.clicked.connect(self.open_log_folder.emit)
         dg_row.addWidget(self.diag_open_btn)
         dg.body_layout.addLayout(dg_row)
-        self.diag_record_check = QCheckBox("Record game windows (video in the diagnostic log)")
+        self.diag_record_check = QCheckBox(tr("Record game windows (video in the diagnostic log)"))
         self.diag_record_check.setToolTip(
-            "Also records a video of each game window the bot runs on (10 frames a second), "
-            "saved in the same .zip as the diagnostic log, with every frame's time so it can "
-            "be matched to the log. Only the game windows are recorded, never the rest of the "
-            "screen. Files get big: about 60 MB per minute for an 800x600 game window (more for "
-            "bigger windows), at most 2 GB per run, which is about 15 minutes with two windows. "
-            "Needs the diagnostic log.")
+            tr("Also records a video of each game window the bot runs on (10 frames a second), saved in "
+               "the same .zip as the diagnostic log, with every frame's time so it can be matched to "
+               "the log. Only the game windows are recorded, never the rest of the screen. Files get "
+               "big: about 60 MB per minute for an 800x600 game window (more for bigger windows), at "
+               "most 2 GB per run, which is about 15 minutes with two windows. Needs the diagnostic log."))
         self.diag_record_check.toggled.connect(self._on_changed)
         self.diag_check.toggled.connect(self._update_record_enabled)
         dg.body_layout.addWidget(self.diag_record_check)
@@ -2881,18 +2914,43 @@ class SettingsTab(QWidget):
         self.diag_last_label.setStyleSheet(f"color: {C['text_dim']}; font-family: {MONO}; font-size: 11px;")
         dg.body_layout.addWidget(self.diag_last_label)
         # --- Theme ---
-        th = Card("Appearance")
+        th = Card(tr("Appearance"))
+        lang_row = QHBoxLayout()
+        lang_row.setSpacing(10)
+        lang_row.addWidget(self._mono_label(tr("Language")))
+        self.language_combo = QComboBox()
+        self.language_combo.addItem(tr("Automatic ({language})", language=i18n.LANGUAGES[i18n.system_language()]),
+                                    "auto")
+        for code, name in i18n.LANGUAGES.items():
+            self.language_combo.addItem(name, code)
+        self.language_combo.setFixedHeight(26)
+        self.language_combo.setMinimumWidth(150)
+        self.language_combo.setToolTip(tr("The language of this window, its help and the bots' messages. "
+                                          "The diagnostic log stays in English."))
+        self.language_combo.currentIndexChanged.connect(self._on_changed)
+        self.language_combo.currentIndexChanged.connect(self._update_language_note)
+        lang_row.addWidget(self.language_combo)
+        self.language_note = self._mono_label("", color=C["text_mute"])
+        lang_row.addWidget(self.language_note, 1)
+        self.language_restart_btn = QPushButton(tr("  Restart now"))
+        self.language_restart_btn.setProperty("class", "Btn")
+        self.language_restart_btn.setIcon(make_icon("refresh", 12, C["text"]))
+        self.language_restart_btn.setCursor(Qt.PointingHandCursor)
+        self.language_restart_btn.clicked.connect(self.restart_requested.emit)
+        self.language_restart_btn.setVisible(False)
+        lang_row.addWidget(self.language_restart_btn)
+        th.body_layout.addLayout(lang_row)
         size_row = QHBoxLayout()
         size_row.setSpacing(10)
-        size_row.addWidget(self._mono_label("Interface size"))
+        size_row.addWidget(self._mono_label(tr("Interface size")))
         self.ui_scale_combo = QComboBox()
         for key, label in UI_SCALE_CHOICES:
-            self.ui_scale_combo.addItem(label, key)
+            self.ui_scale_combo.addItem(i18n.local(label), key)
         self.ui_scale_combo.setFixedHeight(26)
         self.ui_scale_combo.setMinimumWidth(110)
         self.ui_scale_combo.setToolTip(
-            "Makes text, icons and the window bigger or smaller. Auto picks a size from your "
-            "screen. The window is never made bigger than the screen.")
+            tr("Makes text, icons and the window bigger or smaller. Auto picks a size from your screen. "
+               "The window is never made bigger than the screen."))
         self.ui_scale_combo.currentIndexChanged.connect(self._on_changed)
         self.ui_scale_combo.currentIndexChanged.connect(self._update_scale_note)
         size_row.addWidget(self.ui_scale_combo)
@@ -2901,7 +2959,7 @@ class SettingsTab(QWidget):
         th.body_layout.addLayout(size_row)
         th_row = QHBoxLayout()
         th_row.setSpacing(6)
-        th_row.addWidget(self._mono_label("Accent color"))
+        th_row.addWidget(self._mono_label(tr("Accent color")))
         self.swatches: Dict[str, QLabel] = {}
         for color, name in self.SWATCHES:
             sw = QLabel()
@@ -2915,7 +2973,7 @@ class SettingsTab(QWidget):
                     "stop:0 #ff6ec7, stop:0.5 #ffb627, stop:1 #5aa9ff); "
                     "border-radius: 4px;"
                 )
-                sw.setToolTip("Custom color…")
+                sw.setToolTip(tr("Custom color…"))
             else:
                 sw.setStyleSheet(f"background: {color}; border-radius: 4px;")
             sw.mousePressEvent = lambda _ev, c=color: self._select_swatch(c)
@@ -2928,8 +2986,8 @@ class SettingsTab(QWidget):
         th.body_layout.addLayout(th_row)
         layout.addWidget(th)
         # --- Detection bypass ---
-        pv = Card("Detection bypass")
-        self.disguise_check = QCheckBox("Disguise in Task Manager (random name at every start)")
+        pv = Card(tr("Detection bypass"))
+        self.disguise_check = QCheckBox(tr("Disguise in Task Manager (random name at every start)"))
         self.disguise_check.toggled.connect(self._on_changed)
         self.disguise_check.toggled.connect(self._update_disguise_note)
         pv.body_layout.addWidget(self.disguise_check)
@@ -2939,7 +2997,7 @@ class SettingsTab(QWidget):
         self.disguise_note.setWordWrap(True)
         self.disguise_note.setTextInteractionFlags(Qt.TextSelectableByMouse)
         dz_row.addWidget(self.disguise_note, 1)
-        self.restart_btn = QPushButton("  Restart now")
+        self.restart_btn = QPushButton(tr("  Restart now"))
         self.restart_btn.setProperty("class", "Btn")
         self.restart_btn.setIcon(make_icon("refresh", 12, C["text"]))
         self.restart_btn.setCursor(Qt.PointingHandCursor)
@@ -2965,39 +3023,47 @@ class SettingsTab(QWidget):
         running_as = disguise.active_name()
         pending = False
         if not disguise.available():
-            text = "Only in the downloaded program" if wanted else ""
+            text = N_("Only in the downloaded program") if wanted else ""
         elif running_as:
             pending = not wanted
-            text = "Restart to apply" if pending else f"Running as \"{running_as}\""
+            text = N_("Restart to apply") if pending else tr("Running as \"{name}\"", name=running_as)
         elif disguise.LAST_ERROR and wanted:
-            text = f"Failed: {disguise.LAST_ERROR}"
+            text = tr("Failed: {error}", error=disguise.LAST_ERROR)
             pending = True
         elif wanted:
-            text = "Restart to apply"
+            text = N_("Restart to apply")
             pending = True
         else:
             text = ""
-        self.disguise_note.setText(text)
+        self.disguise_note.setText(i18n.local(text))
         self.disguise_note.setVisible(bool(text))
         self.restart_btn.setVisible(pending)
 
+    def _update_language_note(self, *_args) -> None:
+        """A language other than the one in use applies after a restart."""
+        chosen = self.language_combo.currentData() or "auto"
+        wanted = i18n.system_language() if chosen == "auto" else chosen
+        pending = wanted != i18n.current() and not os.environ.get("FISHBOT_LANGUAGE")
+        self.language_note.setText(tr("Restart to apply") if pending else "")
+        self.language_restart_btn.setVisible(pending)
+
     def _update_scale_note(self, *_args) -> None:
-        now = f"now {round(ACTIVE_UI_SCALE * 100)}%"
+        now = tr("now {percent}%", percent=round(ACTIVE_UI_SCALE * 100))
         if ACTIVE_UI_SCALE_SOURCE == "env":
-            self.ui_scale_note.setText(f"{now} (set by QT_SCALE_FACTOR, this setting is ignored)")
+            self.ui_scale_note.setText(tr("{now} (set by QT_SCALE_FACTOR, this setting is ignored)", now=now))
             return
         chosen = self.ui_scale_combo.currentData() or "auto"
         if chosen != ACTIVE_UI_SCALE_SETTING:
-            self.ui_scale_note.setText(f"{now} — restart the program to apply")
+            self.ui_scale_note.setText(tr("{now} — restart the program to apply", now=now))
         elif chosen == "auto":
-            self.ui_scale_note.setText(f"{now} (picked for this screen)")
+            self.ui_scale_note.setText(tr("{now} (picked for this screen)", now=now))
         elif _scale_key(ACTIVE_UI_SCALE) != chosen:
-            self.ui_scale_note.setText(f"{now} (the largest that fits this screen)")
+            self.ui_scale_note.setText(tr("{now} (the largest that fits this screen)", now=now))
         else:
-            self.ui_scale_note.setText(now)
+            self.ui_scale_note.setText(i18n.local(now))
 
     def _mono_label(self, text: str, color: Optional[str] = None) -> QLabel:
-        l = QLabel(text)
+        l = QLabel(i18n.local(text))
         col = color or C["text_dim"]
         l.setStyleSheet(f"color: {col}; font-family: {MONO}; font-size: 12px;")
         return l
@@ -3005,8 +3071,8 @@ class SettingsTab(QWidget):
     def setInputBackend(self, display_name: str, tooltip: str = "") -> None:
         """How mouse and keyboard input reaches the game (shown in the Screen
         Capture & Input card; details in the tooltip)."""
-        self.input_label.setText(f"Input method: {display_name}")
-        self.input_label.setToolTip(tooltip)
+        self.input_label.setText(tr("Input method: {display_name}", display_name=display_name))
+        self.input_label.setToolTip(i18n.local(tooltip))
 
     def _on_changed(self, *_args) -> None:
         if self._suspend_signals:
@@ -3016,15 +3082,15 @@ class SettingsTab(QWidget):
     def _key_combo(self, keys: List[str], tip: str) -> QComboBox:
         combo = QComboBox()
         for k in keys:
-            combo.addItem(self._key_label(k), k)
-        combo.setToolTip(tip)
+            combo.addItem(i18n.local(self._key_label(k)), k)
+        combo.setToolTip(i18n.local(tip))
         combo.setMaxVisibleItems(12)
         combo.currentIndexChanged.connect(self._on_changed)
         return combo
 
     @staticmethod
     def _key_label(key: str) -> str:
-        return "Space" if key == "space" else key.upper()
+        return N_("Space") if key == "space" else key.upper()
 
     @staticmethod
     def _set_key_combo(combo: QComboBox, key: str) -> None:
@@ -3034,18 +3100,19 @@ class SettingsTab(QWidget):
     def _update_qs_desc(self, *_args) -> None:
         key = self._key_label(self.mount_key_combo.currentData() or "g")
         self.qs_desc.setText(
-            f"Skips the fishing animation between catches: Horse presses Ctrl + {key} (the mount key, "
-            "set above); Armor right-clicks a spare armor in the inventory (set Spare Armor on the "
-            "Positions tab), which swaps it with the worn one.")
+            tr("Skips the fishing animation between catches: Horse presses Ctrl + {key} (the mount key, "
+               "set above); Armor right-clicks a spare armor in the inventory (set Spare Armor on the "
+               "Positions tab), which swaps it with the worn one.",
+               key=key))
 
     def setDiagLocation(self, folder: str, fallback: bool) -> None:
-        text = f"Logs are saved in: {folder}"
+        text = tr("Logs are saved in: {folder}", folder=folder)
         if fallback:
-            text += "  (the program folder is not writable, so a per-user folder is used)"
-        self.diag_path_label.setText(text)
+            text += "  " + tr("(the program folder is not writable, so a per-user folder is used)")
+        self.diag_path_label.setText(i18n.local(text))
 
     def setDiagLast(self, text: str) -> None:
-        self.diag_last_label.setText(text)
+        self.diag_last_label.setText(i18n.local(text))
 
     def _on_qs_enable(self, checked: bool) -> None:
         if not checked:
@@ -3086,7 +3153,7 @@ class SettingsTab(QWidget):
     def _select_swatch(self, color: str) -> None:
         if color == "custom":
             chosen = QColorDialog.getColor(
-                QColor(C["accent"]), self, "Pick accent color",
+                QColor(C["accent"]), self, tr("Pick accent color"),
                 QColorDialog.ShowAlphaChannel
             )
             if not chosen.isValid():
@@ -3094,13 +3161,13 @@ class SettingsTab(QWidget):
             color = chosen.name()
             # Update the custom swatch background to the chosen color
             self.swatches["custom"].setStyleSheet(f"background: {color}; border-radius: 4px;")
-            self.swatches["custom"].setToolTip(f"Custom: {color}")
+            self.swatches["custom"].setToolTip(tr("Custom: {color}", color=color))
         for c, lbl in self.swatches.items():
             lbl.setProperty("active", "true" if c == color else "false")
             lbl.style().unpolish(lbl)
             lbl.style().polish(lbl)
         self.accent_label.setText(
-            f"Currently: <span style='color:{color};'>{color.upper()}</span>"
+            tr("Currently: <span style='color:{color};'>{upper}</span>", color=color, upper=color.upper())
         )
         self.accent_label.setTextFormat(Qt.RichText)
         if not self._suspend_signals:
@@ -3115,6 +3182,8 @@ class SettingsTab(QWidget):
         self.human_check.setChecked(cfg.get("human_like_clicking", False))
         self.sound_check.setChecked(cfg.get("sound_alert_on_finish", True))
         self.pause_sound_check.setChecked(bool(cfg.get("sound_on_pause", True)))
+        self.problem_alert_check.setChecked(bool(cfg.get("problem_alert", True)))
+        self.mouse_pause_check.setChecked(bool(cfg.get("pause_on_mouse_move", True)))
         bk = set(cfg.get("bait_keys", ["1", "2", "3", "4"]))
         for k, cb in self.bait_checks.items():
             cb.setChecked(k in bk)
@@ -3139,6 +3208,9 @@ class SettingsTab(QWidget):
         except (TypeError, ValueError):
             choice = 1
         self.tuna_choice_combo.setCurrentIndex(choice if 0 <= choice <= 2 else 1)
+        lang = str(cfg.get("language", "auto"))
+        self.language_combo.setCurrentIndex(max(0, self.language_combo.findData(lang)))
+        self._update_language_note()
         key = str(cfg.get("ui_scale", "auto"))
         idx = self.ui_scale_combo.findData(key if self.ui_scale_combo.findData(key) >= 0 else "auto")
         self.ui_scale_combo.setCurrentIndex(idx)
@@ -3154,13 +3226,13 @@ class SettingsTab(QWidget):
         else:
             # A custom color: show it on the custom swatch and mark that one
             self.swatches["custom"].setStyleSheet(f"background: {accent}; border-radius: 4px;")
-            self.swatches["custom"].setToolTip(f"Custom: {accent}")
+            self.swatches["custom"].setToolTip(tr("Custom: {accent}", accent=accent))
             for c, lbl in self.swatches.items():
                 lbl.setProperty("active", "true" if c == "custom" else "false")
                 lbl.style().unpolish(lbl)
                 lbl.style().polish(lbl)
             self.accent_label.setText(
-                f"Currently: <span style='color:{accent};'>{accent.upper()}</span>"
+                tr("Currently: <span style='color:{accent};'>{upper}</span>", accent=accent, upper=accent.upper())
             )
             self.accent_label.setTextFormat(Qt.RichText)
         self._suspend_signals = False
@@ -3177,6 +3249,8 @@ class SettingsTab(QWidget):
         cfg["human_like_clicking"] = self.human_check.isChecked()
         cfg["sound_alert_on_finish"] = self.sound_check.isChecked()
         cfg["sound_on_pause"] = self.pause_sound_check.isChecked()
+        cfg["problem_alert"] = self.problem_alert_check.isChecked()
+        cfg["pause_on_mouse_move"] = self.mouse_pause_check.isChecked()
         cfg["bait_keys"] = [k for k, cb in self.bait_checks.items() if cb.isChecked()]
         try:
             cfg["bait_quantity"] = min(100000, max(1, int(self.bait_qty_input.text())))
@@ -3202,6 +3276,7 @@ class SettingsTab(QWidget):
             cfg["capture_backend"] = "window" if self._capture_backend == "window" else "auto"
         self._capture_backend = cfg["capture_backend"]
         cfg["ui_scale"] = self.ui_scale_combo.currentData() or "auto"
+        cfg["language"] = self.language_combo.currentData() or "auto"
         cfg[disguise.CONFIG_KEY] = self.disguise_check.isChecked()
 
     def setAutoFish(self, enabled: bool) -> None:
@@ -3252,13 +3327,13 @@ class SettingsTab(QWidget):
 
     # Profile actions — the window owns the configuration, so it does the I/O.
     def _profile_load(self) -> None:
-        path, _ = QFileDialog.getOpenFileName(self, "Load profile", os.getcwd(), "JSON (*.json)")
+        path, _ = QFileDialog.getOpenFileName(self, tr("Load profile"), os.getcwd(), "JSON (*.json)")
         if path:
             self.profile_load_requested.emit(path)
 
     def _profile_save(self) -> None:
         path, _ = QFileDialog.getSaveFileName(
-            self, "Save profile", os.path.join(os.getcwd(), "profile.json"), "JSON (*.json)")
+            self, tr("Save profile"), os.path.join(os.getcwd(), "profile.json"), "JSON (*.json)")
         if path:
             self.profile_save_requested.emit(path)
 
@@ -3274,7 +3349,7 @@ class SettingsTab(QWidget):
 def section_divider(text: str) -> QHBoxLayout:
     l = QHBoxLayout()
     l.setSpacing(10)
-    label = QLabel(text.upper())
+    label = QLabel(i18n.local(text).upper())
     label.setProperty("class", "SectionDivider")
     line = QFrame()
     line.setFixedHeight(1)
@@ -3292,19 +3367,19 @@ class FishModal(QDialog):
 
     # (tab id, icon, label, entries, options shown in the legend, hint)
     TABS = [
-        ("bait", "target", "Bait fish", BAIT_DISPLAY, ("keep", "drop", "use"),
-         "Use puts them on the rod instead of pressing the bait key."),
-        ("fish", "fish", "Fish", FISH_DISPLAY, ("keep", "drop", "open"),
-         "Dead fish follow their fish: dropped if it drops, kept otherwise."),
-        ("items", "package", "Items", ITEM_DISPLAY, ("keep", "drop"), ""),
+        ("bait", "target", N_("Bait fish"), BAIT_DISPLAY, ("keep", "drop", "use"),
+         N_("Use puts them on the rod instead of pressing the bait key.")),
+        ("fish", "fish", N_("Fish"), FISH_DISPLAY, ("keep", "drop", "open"),
+         N_("Dead fish follow their fish: dropped if it drops, kept otherwise.")),
+        ("items", "package", N_("Items"), ITEM_DISPLAY, ("keep", "drop"), ""),
     ]
     COLUMNS = 6
-    _LEGEND = {"keep": ("K", "green", "Keep"), "drop": ("D", "red", "Drop"),
-               "open": ("O", "blue", "Open"), "use": ("U", "purple", "Use as bait")}
+    _LEGEND = {"keep": ("K", "green", N_("Keep")), "drop": ("D", "red", N_("Drop")),
+               "open": ("O", "blue", N_("Open")), "use": ("U", "purple", N_("Use as bait"))}
 
     def __init__(self, current_actions: Dict[str, str], parent: Optional[QWidget] = None):
         super().__init__(parent)
-        self.setWindowTitle("Fish & Item Selection")
+        self.setWindowTitle(tr("Fish & Item Selection"))
         self.setModal(True)
         self.resize(600, 500)
         self.setMinimumSize(560, 400)
@@ -3327,7 +3402,7 @@ class FishModal(QDialog):
         header.setProperty("class", "ModalHeader")
         hl = QHBoxLayout(header)
         hl.setContentsMargins(16, 10, 12, 10)
-        title = QLabel("FISH & ITEM SELECTION")
+        title = QLabel(tr("FISH & ITEM SELECTION"))
         title.setProperty("class", "ModalTitle")
         hl.addWidget(title)
         hl.addStretch(1)
@@ -3351,9 +3426,9 @@ class FishModal(QDialog):
         fl = QHBoxLayout(footer)
         fl.setContentsMargins(16, 10, 16, 10)
         fl.setSpacing(6)
-        self.keep_all_btn = QPushButton("Keep All")
+        self.keep_all_btn = QPushButton(tr("Keep All"))
         self.keep_all_btn.clicked.connect(lambda: self._set_tab_all("keep"))
-        self.drop_all_btn = QPushButton("Drop All")
+        self.drop_all_btn = QPushButton(tr("Drop All"))
         self.drop_all_btn.clicked.connect(lambda: self._set_tab_all("drop"))
         self.third_all_btn = QPushButton()
         self.third_all_btn.clicked.connect(self._third_all)
@@ -3362,11 +3437,11 @@ class FishModal(QDialog):
             b.setCursor(Qt.PointingHandCursor)
             fl.addWidget(b)
         fl.addStretch(1)
-        cancel_btn = QPushButton("Cancel")
+        cancel_btn = QPushButton(tr("Cancel"))
         cancel_btn.setProperty("class", "Btn")
         cancel_btn.setCursor(Qt.PointingHandCursor)
         cancel_btn.clicked.connect(self.reject)
-        save_btn = QPushButton("  Save")
+        save_btn = QPushButton(tr("  Save"))
         save_btn.setProperty("class", "BtnPrimary")
         save_btn.setIcon(make_icon("save", 12, C["on_accent"]))
         save_btn.setCursor(Qt.PointingHandCursor)
@@ -3386,10 +3461,10 @@ class FishModal(QDialog):
         pl.setContentsMargins(0, 0, 0, 0)
         pl.setSpacing(0)
         sep = f" <span style='color:{C['text_mute']}'>·</span> "
-        legend = sep.join(f"<span style='color:{C[color]}; font-weight:700'>{letter}</span> {word}"
+        legend = sep.join(f"<span style='color:{C[color]}; font-weight:700'>{letter}</span> {tr(word)}"
                           for letter, color, word in (self._LEGEND[o] for o in options))
         if hint:
-            legend += f"<br><span style='color:{C['text_mute']}'>{hint}</span>"
+            legend += f"<br><span style='color:{C['text_mute']}'>{tr(hint)}</span>"
         lbl = QLabel(legend)
         lbl.setTextFormat(Qt.RichText)
         lbl.setWordWrap(True)
@@ -3424,7 +3499,7 @@ class FishModal(QDialog):
         self.stack.setCurrentWidget(self._pages[tid])
         third = {"bait": "Use All", "fish": "Open All"}.get(tid)
         self.third_all_btn.setVisible(third is not None)
-        self.third_all_btn.setText(third or "")
+        self.third_all_btn.setText(i18n.local(third or ""))
 
     def _set_tab_all(self, action: str) -> None:
         self._set_all(self._tab_assets[self.tabs.active()], action)
@@ -3463,7 +3538,7 @@ class FishTile(QFrame):
         self._asset = asset
         self._name = name
         self._kd_only = kd_only
-        self.setToolTip(name)
+        self.setToolTip(i18n.local(name))
         layout = QVBoxLayout(self)
         layout.setContentsMargins(6, 6, 6, 6)
         layout.setSpacing(4)
@@ -3476,7 +3551,7 @@ class FishTile(QFrame):
         self._load_img(asset, emoji)
         layout.addWidget(self.img, alignment=Qt.AlignHCenter)
 
-        nm = QLabel(name)
+        nm = QLabel(i18n.local(name))
         nm.setProperty("class", "FishName")
         nm.setStyleSheet(f"color: {C['text']}; font-family: {MONO}; font-size: 11px;")
         nm.setAlignment(Qt.AlignCenter)
@@ -3489,8 +3564,9 @@ class FishTile(QFrame):
         elif is_bait_fish(asset):
             # A bait fish does not open: a right-click puts it on the rod
             seg_opts = [("keep", "K"), ("drop", "D"), ("use", "U")]
-            self.setToolTip(f"{name}. U: use it as bait. Each cast puts the next one on the rod "
-                            "instead of pressing the bait key, in the order they were found.")
+            self.setToolTip(tr("{name}. U: use it as bait. Each cast puts the next one on the rod "
+                               "instead of pressing the bait key, in the order they were found.",
+                               name=name))
         else:
             seg_opts = [("keep", "K"), ("drop", "D"), ("open", "O")]
         action = normalize_fish_action(action, asset)
@@ -3510,7 +3586,7 @@ class FishTile(QFrame):
                 self.img.setPixmap(pix.scaled(32, 32, Qt.KeepAspectRatio, Qt.SmoothTransformation))
                 return
         # No picture: the name's first letter (no emoji anywhere in the GUI)
-        self.img.setText(emoji or self._name[:1].upper())
+        self.img.setText(i18n.local(emoji or self._name[:1].upper()))
         self.img.setStyleSheet(self.img.styleSheet() + " font-size: 18px; font-weight: 700;")
 
     def _on_seg(self, action: str) -> None:
@@ -3533,41 +3609,41 @@ class TimingModal(QDialog):
     saved = Signal(dict)  # {timing_key: seconds}
 
     GROUPS: List[Tuple[str, List[Tuple[str, str, int, int, int]]]] = [
-        ("Fish Clicking", [
-            ("Cursor settle before click", "timing_cursor_settle", 12,  3,  50),
-            ("Mouse button hold",          "timing_button_hold",    8,  3,  50),
-            ("Post-click settle",          "timing_post_click",    35, 10, 100),
+        (N_("Fish Clicking"), [
+            (N_("Cursor settle before click"), "timing_cursor_settle", 12,  3,  50),
+            (N_("Mouse button hold"),          "timing_button_hold",    8,  3,  50),
+            (N_("Post-click settle"),          "timing_post_click",    35, 10, 100),
         ]),
-        ("Click Rhythm (Human-like)", [
-            ("Min reaction delay", "timing_human_min", 150,  50,  800),
-            ("Max reaction delay", "timing_human_max", 400, 100, 1200),
+        (N_("Click Rhythm (Human-like)"), [
+            (N_("Min reaction delay"), "timing_human_min", 150,  50,  800),
+            (N_("Max reaction delay"), "timing_human_max", 400, 100, 1200),
         ]),
-        ("Key Presses", [
-            ("Key hold duration",     "timing_key_hold",   25, 10, 100),
-            ("Pre-key window settle", "timing_key_settle", 30, 10,  60),
+        (N_("Key Presses"), [
+            (N_("Key hold duration"),     "timing_key_hold",   25, 10, 100),
+            (N_("Pre-key window settle"), "timing_key_settle", 30, 10,  60),
         ]),
-        ("Bait & Cast", [
-            ("Bait → Cast key delay", "timing_cast_interkey", 50, 20, 200),
-            ("Max wait for a bite",    "timing_minigame_timeout", 6000, 3000, 30000),
-            ("Wait before next cast",  "timing_recast_wait",      4000,    0, 10000),
+        (N_("Bait & Cast"), [
+            (N_("Bait → Cast key delay"), "timing_cast_interkey", 50, 20, 200),
+            (N_("Max wait for a bite"),    "timing_minigame_timeout", 6000, 3000, 30000),
+            (N_("Wait before next cast"),  "timing_recast_wait",      4000,    0, 10000),
         ]),
-        ("Item Handling", [
-            ("Wait for item after catch",    "timing_catch_wait",     400, 100, 1500),
-            ("Wait after right-click (open)","timing_open_wait",      100,  50,  500),
-            ("Dead-fish re-check delay",     "timing_dead_fish_check",100,  50,  500),
+        (N_("Item Handling"), [
+            (N_("Wait for item after catch"),    "timing_catch_wait",     400, 100, 1500),
+            (N_("Wait after right-click (open)"),"timing_open_wait",      100,  50,  500),
+            (N_("Dead-fish re-check delay"),     "timing_dead_fish_check",100,  50,  500),
         ]),
-        ("Drop Action", [
-            ("Pause between drop steps", "timing_drop_settle", 120, 50, 600),
+        (N_("Drop Action"), [
+            (N_("Pause between drop steps"), "timing_drop_settle", 120, 50, 600),
         ]),
-        ("Quick Skip", [
-            ("Gap between mount-key presses", "timing_quickskip_between", 100, 50, 600),
-            ("Settle after quick skip",    "timing_quickskip_after",   100, 50, 400),
+        (N_("Quick Skip"), [
+            (N_("Gap between mount-key presses"), "timing_quickskip_between", 100, 50, 600),
+            (N_("Settle after quick skip"),    "timing_quickskip_after",   100, 50, 400),
         ]),
     ]
 
     def __init__(self, current: Dict[str, float], parent: Optional[QWidget] = None):
         super().__init__(parent)
-        self.setWindowTitle("Timing Settings")
+        self.setWindowTitle(tr("Timing Settings"))
         self.setModal(True)
         self.resize(450, 640)
         self._sliders: Dict[str, QSlider] = {}
@@ -3582,7 +3658,7 @@ class TimingModal(QDialog):
         header.setProperty("class", "ModalHeader")
         hl = QHBoxLayout(header)
         hl.setContentsMargins(16, 12, 12, 12)
-        title = QLabel("TIMING SETTINGS")
+        title = QLabel(tr("TIMING SETTINGS"))
         title.setProperty("class", "ModalTitle")
         hl.addWidget(title)
         hl.addStretch(1)
@@ -3591,8 +3667,8 @@ class TimingModal(QDialog):
         close_btn.setProperty("class", "BtnGhost")
         close_btn.setFixedSize(28, 28)
         close_btn.setCursor(Qt.PointingHandCursor)
-        close_btn.setToolTip("Close")
-        close_btn.setAccessibleName("Close")
+        close_btn.setToolTip(tr("Close"))
+        close_btn.setAccessibleName(tr("Close"))
         close_btn.clicked.connect(self.reject)
         hl.addWidget(close_btn)
         outer.addWidget(header)
@@ -3605,7 +3681,7 @@ class TimingModal(QDialog):
         bl = QVBoxLayout(body)
         bl.setContentsMargins(16, 12, 16, 12)
         bl.setSpacing(8)
-        intro = QLabel("These are the waits between clicks and key presses.")
+        intro = QLabel(tr("These are the waits between clicks and key presses."))
         intro.setWordWrap(True)
         intro.setStyleSheet(f"color: {C['text_mute']}; font-family: {MONO}; font-size: 11px;")
         bl.addWidget(intro)
@@ -3616,7 +3692,7 @@ class TimingModal(QDialog):
                 value_ms = max(mn, min(mx, value_ms))
                 row = QHBoxLayout()
                 row.setSpacing(12)
-                lbl = QLabel(label)
+                lbl = QLabel(i18n.local(label))
                 lbl.setStyleSheet(f"color: {C['text']}; font-family: {MONO}; font-size: 12px;")
                 lbl.setWordWrap(True)
                 lbl.setMinimumWidth(150)
@@ -3628,11 +3704,11 @@ class TimingModal(QDialog):
                 slider.setFixedHeight(20)
                 slider.setMinimumWidth(100)
                 row.addWidget(slider, 1)
-                val = QLabel(f"{value_ms}ms")
+                val = QLabel(tr("{value_ms}ms", value_ms=value_ms))
                 val.setProperty("class", "AccentText")
                 val.setFixedWidth(68)
                 val.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
-                slider.valueChanged.connect(lambda v, lab=val: lab.setText(f"{v}ms"))
+                slider.valueChanged.connect(lambda v, lab=val: lab.setText(tr("{v}ms", v=v)))
                 row.addWidget(val)
                 bl.addLayout(row)
                 self._sliders[key] = slider
@@ -3646,16 +3722,16 @@ class TimingModal(QDialog):
         footer.setProperty("class", "ModalFooter")
         fl = QHBoxLayout(footer)
         fl.setContentsMargins(16, 12, 16, 12)
-        reset_btn = QPushButton("  Reset Defaults")
+        reset_btn = QPushButton(tr("  Reset Defaults"))
         reset_btn.setProperty("class", "BtnGhost")
         reset_btn.setIcon(make_icon("reset", 12, C["text"]))
         reset_btn.setCursor(Qt.PointingHandCursor)
         reset_btn.clicked.connect(self._reset)
         fl.addWidget(reset_btn)
         fl.addStretch(1)
-        cancel = QPushButton("Cancel"); cancel.setProperty("class", "Btn"); cancel.setCursor(Qt.PointingHandCursor)
+        cancel = QPushButton(tr("Cancel")); cancel.setProperty("class", "Btn"); cancel.setCursor(Qt.PointingHandCursor)
         cancel.clicked.connect(self.reject)
-        save = QPushButton("  Save"); save.setProperty("class", "BtnPrimary")
+        save = QPushButton(tr("  Save")); save.setProperty("class", "BtnPrimary")
         save.setIcon(make_icon("save", 12, C["on_accent"]))
         save.setCursor(Qt.PointingHandCursor)
         save.clicked.connect(self._save)
@@ -3674,8 +3750,8 @@ class TimingModal(QDialog):
         h_min = self._sliders["timing_human_min"].value()
         h_max = self._sliders["timing_human_max"].value()
         if h_min >= h_max:
-            QMessageBox.warning(self, "Invalid timing",
-                                "Human-like max delay must be greater than min delay.")
+            QMessageBox.warning(self, tr("Invalid timing"),
+                                tr("Human-like max delay must be greater than min delay."))
             return
         out: Dict[str, float] = {}
         for _g, items in self.GROUPS:
@@ -3700,7 +3776,7 @@ class SetupWizard(QDialog):
         self.win = win
         self.mode = mode
         jig = mode == MODE_JIGSAW
-        self.setWindowTitle("Jigsaw Puzzle setup" if jig else "Fishing setup")
+        self.setWindowTitle(tr("Jigsaw Puzzle setup") if jig else tr("Fishing setup"))
         self.setModal(False)
         self.resize(720, 700)
         self._step = 0
@@ -3712,20 +3788,20 @@ class SetupWizard(QDialog):
         self._qs_radios: Dict[str, QRadioButton] = {}
 
         if jig:
-            self._steps = [("Welcome", self._build_welcome_jigsaw),
-                           ("Windows", self._build_windows),
-                           ("Puzzle grid", self._build_grid),
-                           ("Confirm", self._build_confirm_jigsaw),
-                           ("Crates", self._build_crates),
-                           ("Ready", self._build_ready)]
+            self._steps = [(N_("Welcome"), self._build_welcome_jigsaw),
+                           (N_("Windows"), self._build_windows),
+                           (N_("Puzzle grid"), self._build_grid),
+                           (N_("Confirm"), self._build_confirm_jigsaw),
+                           (N_("Crates"), self._build_crates),
+                           (N_("Ready"), self._build_ready)]
         else:
-            self._steps = [("Welcome", self._build_welcome_fishing),
-                           ("Windows", self._build_windows),
-                           ("Inventory", self._build_pages),
-                           ("Bait", self._build_bait),
-                           ("Catch", self._build_fish),
-                           ("Quick skip", self._build_quick_skip),
-                           ("Ready", self._build_ready)]
+            self._steps = [(N_("Welcome"), self._build_welcome_fishing),
+                           (N_("Windows"), self._build_windows),
+                           (N_("Inventory"), self._build_pages),
+                           (N_("Bait"), self._build_bait),
+                           (N_("Catch"), self._build_fish),
+                           (N_("Quick skip"), self._build_quick_skip),
+                           (N_("Ready"), self._build_ready)]
 
         outer = QVBoxLayout(self)
         outer.setContentsMargins(0, 0, 0, 0)
@@ -3735,7 +3811,7 @@ class SetupWizard(QDialog):
         header.setProperty("class", "ModalHeader")
         hl = QHBoxLayout(header)
         hl.setContentsMargins(16, 12, 12, 12)
-        title = QLabel(("JIGSAW PUZZLE" if jig else "FISHING") + " SETUP")
+        title = QLabel(tr("JIGSAW PUZZLE SETUP") if jig else tr("FISHING SETUP"))
         title.setProperty("class", "ModalTitle")
         hl.addWidget(title)
         hl.addStretch(1)
@@ -3744,7 +3820,7 @@ class SetupWizard(QDialog):
         close_btn.setProperty("class", "BtnGhost")
         close_btn.setFixedSize(28, 28)
         close_btn.setCursor(Qt.PointingHandCursor)
-        close_btn.setToolTip("Close (what you set is kept)")
+        close_btn.setToolTip(tr("Close (what you set is kept)"))
         close_btn.clicked.connect(self.close)
         hl.addWidget(close_btn)
         outer.addWidget(header)
@@ -3760,11 +3836,11 @@ class SetupWizard(QDialog):
             num.setProperty("class", "WizNum")
             num.setFixedSize(22, 22)
             num.setAlignment(Qt.AlignCenter)
-            txt = QLabel(name.upper())
+            txt = QLabel(i18n.local(name).upper())
             txt.setProperty("class", "WizStep")
             for lbl in (num, txt):
                 lbl.setCursor(Qt.PointingHandCursor)
-                lbl.setToolTip(f"Go to step {i + 1}: {name}")
+                lbl.setToolTip(tr("Go to step {value}: {name}", value=i + 1, name=name))
                 lbl.installEventFilter(self)
             cl.addWidget(num)
             cl.addWidget(txt)
@@ -3777,8 +3853,8 @@ class SetupWizard(QDialog):
         cl.addStretch(1)
         outer.addWidget(chips)
 
-        self.lock_banner = QLabel("A bot is running: stop it to change the setup. What is shown here "
-                                  "stays up to date.")
+        self.lock_banner = QLabel(tr("A bot is running: stop it to change the setup. What is shown here "
+                                     "stays up to date."))
         self.lock_banner.setObjectName("CaptureBanner")
         self.lock_banner.setProperty("class", "NoticeText")
         self.lock_banner.setWordWrap(True)
@@ -3804,11 +3880,11 @@ class SetupWizard(QDialog):
         self.guide_btn = guide_button(lambda: open_guide(self, None))
         fl.addWidget(self.guide_btn)
         fl.addStretch(1)
-        self.back_btn = QPushButton("Back")
+        self.back_btn = QPushButton(tr("Back"))
         self.back_btn.setProperty("class", "Btn")
         self.back_btn.setCursor(Qt.PointingHandCursor)
         self.back_btn.clicked.connect(self._back)
-        self.next_btn = QPushButton("Next  ")
+        self.next_btn = QPushButton(tr("Next  "))
         self.next_btn.setProperty("class", "BtnPrimary")
         self.next_btn.setLayoutDirection(Qt.RightToLeft)
         self.next_btn.setCursor(Qt.PointingHandCursor)
@@ -3834,7 +3910,7 @@ class SetupWizard(QDialog):
         self.stack.setCurrentIndex(self._step)
         self.back_btn.setVisible(self._step > 0)
         last = self._step == len(self._steps) - 1
-        self.next_btn.setText("Finish  " if last else "Next  ")
+        self.next_btn.setText(tr("Finish  ") if last else tr("Next  "))
         self.next_btn.setIcon(make_icon("check" if last else "chevron-right", 12, C["on_accent"]))
         self.refresh()
 
@@ -3893,7 +3969,7 @@ class SetupWizard(QDialog):
                 state = "missing"
             else:
                 state = ""
-            num.setText({"done": "✓", "missing": "!"}.get(state, str(i + 1)))
+            num.setText(i18n.local({"done": "✓", "missing": "!"}.get(state, str(i + 1))))
             for w in (num, txt):
                 if w.property("state") != state:
                     w.setProperty("state", state)
@@ -3931,11 +4007,11 @@ class SetupWizard(QDialog):
         l = QVBoxLayout(w)
         l.setContentsMargins(20, 16, 20, 16)
         l.setSpacing(10)
-        t = QLabel(title)
+        t = QLabel(i18n.local(title))
         t.setProperty("class", "WizTitle")
         l.addWidget(t)
         if intro:
-            b = QLabel(intro)
+            b = QLabel(i18n.local(intro))
             b.setProperty("class", "WizBody")
             b.setWordWrap(True)
             b.setTextFormat(Qt.RichText)
@@ -3960,7 +4036,7 @@ class SetupWizard(QDialog):
         return lbl
 
     def _pill(self, key: str, label: str, optional: bool, note: str = "") -> CoordPill:
-        pill = CoordPill(label, optional=optional)
+        pill = CoordPill(i18n.local(label), optional=optional)
         if note:
             pill.setOptional(optional, note)
         pill.clicked.connect(lambda k=key: self.win._begin_capture(k))
@@ -3971,64 +4047,65 @@ class SetupWizard(QDialog):
     def _bind_check(self, text: str, target: QCheckBox, tip: str = "") -> QCheckBox:
         """A checkbox mirroring one of the window's own (changing it changes
         the setting, which saves it)."""
-        cb = QCheckBox(text)
+        cb = QCheckBox(i18n.local(text))
         cb.setChecked(target.isChecked())
         if tip:
-            cb.setToolTip(tip)
+            cb.setToolTip(i18n.local(tip))
         cb.toggled.connect(lambda v, t=target: t.isChecked() != v and t.setChecked(v))
         self._binds.append((cb, target))
         return cb
 
     @staticmethod
     def _ok(text: str) -> str:
-        return f"<span style='color:{C['green']}'>✓ {text}</span>"
+        return f"<span style='color:{C['green']}'>✓ {i18n.local(text)}</span>"
 
     @staticmethod
     def _bad(text: str) -> str:
-        return f"<span style='color:{C['red']}'>✗ {text}</span>"
+        return f"<span style='color:{C['red']}'>✗ {i18n.local(text)}</span>"
 
     @staticmethod
     def _wait(text: str) -> str:
-        return f"<span style='color:{C['orange']}'>… {text}</span>"
+        return f"<span style='color:{C['orange']}'>… {i18n.local(text)}</span>"
 
     # ------------------------------------------------------------------ steps
     def _build_welcome_fishing(self) -> QWidget:
         w, l = self._page(
-            "Welcome to Fishing",
-            "The bot casts, plays the fishing minigame and handles the catch in up to "
-            f"{MAX_WINDOWS} game clients at once.<br><br>"
-            "<b>Before you start:</b> open the game, log in, stand at the water with a fishing rod "
-            "equipped, put your bait on the hotbar keys and open the inventory.<br><br>"
-            "The next steps pick the game windows, show the bot where your inventory is and which "
-            "bait keys to use. Every step can be skipped and changed later on the tabs.<br><br>"
-            "Most steps set a <b>position</b>: click it here, then click that point in the game:")
+            tr("Welcome to Fishing"),
+            tr("The bot casts, plays the fishing minigame and handles the catch in up to {max_windows} "
+               "game clients at once.<br><br><b>Before you start:</b> open the game, log in, stand at "
+               "the water with a fishing rod equipped, put your bait on the hotbar keys and open the "
+               "inventory.<br><br>The next steps pick the game windows, show the bot where your "
+               "inventory is and which bait keys to use. Every step can be skipped and changed later on "
+               "the tabs.<br><br>Most steps set a <b>position</b>: click it here, then click that point "
+               "in the game:",
+               max_windows=MAX_WINDOWS))
         l.addWidget(self._picture("set_position"))
         l.addStretch(1)
         return w
 
     def _build_welcome_jigsaw(self) -> QWidget:
         w, l = self._page(
-            "Welcome to the Jigsaw Puzzle",
-            "The solver opens fish puzzle crates and places the pieces on the Fishing Jigsaw "
-            "board, in up to " f"{MAX_WINDOWS} game clients.<br><br>"
-            "<b>Before you start:</b> open the game, have puzzle crates in the crate slot or "
-            "inventory and open the Fish Puzzle window.<br><br>"
-            "The solver needs a move table, built once on this PC (1–5 minutes). "
-            "You can keep setting up while it is built. Move table:")
+            tr("Welcome to the Jigsaw Puzzle"),
+            tr("The solver opens fish puzzle crates and places the pieces on the Fishing Jigsaw board, "
+               "in up to {max_windows} game clients.<br><br><b>Before you start:</b> open the game, "
+               "have puzzle crates in the crate slot or inventory and open the Fish Puzzle "
+               "window.<br><br>The solver needs a move table, built once on this PC (1–5 minutes). You "
+               "can keep setting up while it is built. Move table:",
+               max_windows=MAX_WINDOWS))
         l.addWidget(self._status_label("solver"))
         l.addStretch(1)
         return w
 
     def _build_windows(self) -> QWidget:
         w, l = self._page(
-            "Pick the game windows",
-            "Tick every game client the bot should run in. All of them must have the same window "
-            "size: positions are set once and used in every window.")
+            tr("Pick the game windows"),
+            tr("Tick every game client the bot should run in. All of them must have the same window "
+               "size: positions are set once and used in every window."))
         self._win_list = QVBoxLayout()
         self._win_list.setSpacing(4)
         l.addLayout(self._win_list)
         row = QHBoxLayout()
-        refresh = QPushButton("  Refresh")
+        refresh = QPushButton(tr("  Refresh"))
         refresh.setProperty("class", "BtnGhost")
         refresh.setIcon(make_icon("refresh", 12, C["text"]))
         refresh.setCursor(Qt.PointingHandCursor)
@@ -4057,13 +4134,13 @@ class SetupWizard(QDialog):
         names = [self.win.dashboard.window_rows[0].combo.itemData(i)
                  for i in range(1, self.win.dashboard.window_rows[0].combo.count())]
         if not names:
-            empty = QLabel("No windows found. Start the game, then press Refresh.")
+            empty = QLabel(tr("No windows found. Start the game, then press Refresh."))
             empty.setProperty("class", "Hint")
             self._win_list.addWidget(empty)
             return
         selected = set(self.win.selected_window_names())
         for n in names:
-            cb = QCheckBox(n)
+            cb = QCheckBox(i18n.local(n))
             cb.setChecked(n in selected)
             cb.toggled.connect(self._windows_ticked)
             self._win_boxes[n] = cb
@@ -4082,43 +4159,43 @@ class SetupWizard(QDialog):
                 names = [n for n, cb in self._win_boxes.items() if cb.isChecked()]
             names = names[:MAX_WINDOWS]
             if "windows" in self._status:
-                QToolTip.showText(QCursor.pos(), f"At most {MAX_WINDOWS} windows.")
+                QToolTip.showText(QCursor.pos(), tr("At most {max_windows} windows.", max_windows=MAX_WINDOWS))
         self.win.apply_window_selection(names)
 
     def _build_pages(self) -> QWidget:
         w, l = self._page(
-            "Show the bot your inventory",
-            "Open the inventory in the game. Click <b>Page 1</b> below, then click tab <b>I</b> of "
-            "the inventory in the game window. Do the same for the further pages your client has, "
-            "in order. <b>Esc</b> or a right click cancels.")
+            tr("Show the bot your inventory"),
+            tr("Open the inventory in the game. Click <b>Page 1</b> below, then click tab <b>I</b> of "
+               "the inventory in the game window. Do the same for the further pages your client has, in "
+               "order. <b>Esc</b> or a right click cancels."))
         for page_row in [(1, 2, 3, 4), (5, 6, 7, 8)]:
             row = QHBoxLayout()
             row.setSpacing(8)
             for n in page_row:
-                row.addWidget(self._pill(f"page{n}", f"Page {n}", optional=n > 1), 1)
+                row.addWidget(self._pill(f"page{n}", tr("Page {n}", n=n), optional=n > 1), 1)
             l.addLayout(row)
         l.addWidget(self._status_label("pages"))
         l.addWidget(self._picture("inventory_tabs"))
         show_me = guide_button(lambda: open_guide(self, "inventory_tabs"))
-        show_me.setText("  Open this in the guide")
+        show_me.setText(tr("  Open this in the guide"))
         l.addWidget(show_me, 0, Qt.AlignLeft)
         l.addStretch(1)
         return w
 
     def _build_bait(self) -> QWidget:
         w, l = self._page(
-            "Bait",
-            "Tick the hotbar keys your bait is on and how much bait each key holds. The bot counts "
-            "the bait down per cast and stops when it is used up; after restocking press "
-            "<b>Reset Bait</b> on the Dashboard.")
+            tr("Bait"),
+            tr("Tick the hotbar keys your bait is on and how much bait each key holds. The bot counts "
+               "the bait down per cast and stops when it is used up; after restocking press <b>Reset "
+               "Bait</b> on the Dashboard."))
         s = self.win.settings
         grid = QGridLayout()
         grid.setSpacing(8)
         for i, k in enumerate(SettingsTab.BAIT_KEYS):
-            grid.addWidget(self._bind_check(k, s.bait_checks[k]), i // 4, i % 4)
+            grid.addWidget(self._bind_check(i18n.local(k), s.bait_checks[k]), i // 4, i % 4)
         l.addLayout(grid)
         qty = QHBoxLayout()
-        qty.addWidget(QLabel("Bait per key"))
+        qty.addWidget(QLabel(tr("Bait per key")))
         self._qty = QLineEdit(s.bait_qty_input.text())
         self._qty.setFixedWidth(80)
         self._qty.setValidator(QIntValidator(1, 100000, self._qty))
@@ -4127,9 +4204,9 @@ class SetupWizard(QDialog):
         qty.addStretch(1)
         l.addLayout(qty)
         l.addSpacing(6)
-        l.addWidget(self._bind_check("Human-like mouse timing", s.human_check,
-                                     s.human_check.toolTip()))
-        l.addWidget(self._bind_check("Sound alert when all windows are out of bait", s.sound_check))
+        l.addWidget(self._bind_check(tr("Human-like mouse timing"), s.human_check,
+                                     i18n.local(s.human_check.toolTip())))
+        l.addWidget(self._bind_check(tr("Sound alert when all windows are out of bait"), s.sound_check))
         l.addWidget(self._status_label("bait"))
         l.addWidget(self._picture("bait"))
         l.addStretch(1)
@@ -4138,18 +4215,18 @@ class SetupWizard(QDialog):
     def _qty_done(self) -> None:
         s = self.win.settings
         if self._qty.text() and self._qty.text() != s.bait_qty_input.text():
-            s.bait_qty_input.setText(self._qty.text())
+            s.bait_qty_input.setText(i18n.local(self._qty.text()))
             s._on_changed()
 
     def _build_fish(self) -> QWidget:
         w, l = self._page(
-            "What to do with the catch (optional)",
-            "With automatic handling on, the bot keeps, drops/sells or opens each catch as you "
-            "choose. Dropping always needs <b>Confirm</b> (the Yes button of the game's drop "
-            "dialog). Set <b>Drop / Sell</b> only if your client first asks drop or sell; if it only "
-            "asks yes/no, leave Drop / Sell empty. Skip this step to keep everything.")
-        l.addWidget(self._bind_check("Handle the catch automatically", self.win.settings.auto_check))
-        btn = QPushButton("  Choose fish and items…")
+            tr("What to do with the catch (optional)"),
+            tr("With automatic handling on, the bot keeps, drops/sells or opens each catch as you "
+               "choose. Dropping always needs <b>Confirm</b> (the Yes button of the game's drop "
+               "dialog). Set <b>Drop / Sell</b> only if your client first asks drop or sell; if it only "
+               "asks yes/no, leave Drop / Sell empty. Skip this step to keep everything."))
+        l.addWidget(self._bind_check(tr("Handle the catch automatically"), self.win.settings.auto_check))
+        btn = QPushButton(tr("  Choose fish and items…"))
         btn.setProperty("class", "Btn")
         btn.setIcon(make_icon("fish", 14, C["text"]))
         btn.setCursor(Qt.PointingHandCursor)
@@ -4157,29 +4234,28 @@ class SetupWizard(QDialog):
         l.addWidget(btn, 0, Qt.AlignLeft)
         row = QHBoxLayout()
         row.setSpacing(8)
-        row.addWidget(self._pill("drop", "Drop / Sell", optional=True), 1)
-        row.addWidget(self._pill("confirm", "Confirm", optional=True, note="for drops"), 1)
+        row.addWidget(self._pill("drop", tr("Drop / Sell"), optional=True), 1)
+        row.addWidget(self._pill("confirm", tr("Confirm"), optional=True, note=tr("for drops")), 1)
         l.addLayout(row)
         l.addWidget(self._status_label("fish"))
         l.addWidget(self._picture("drop_confirm"))
         g = guide_button(lambda: open_guide(self, "drop_confirm"))
-        g.setText("  Open this in the guide")
+        g.setText(tr("  Open this in the guide"))
         l.addWidget(g, 0, Qt.AlignLeft)
         l.addStretch(1)
         return w
 
     def _build_quick_skip(self) -> QWidget:
         w, l = self._page(
-            "Quick skip (optional)",
-            "Ends the fishing animation after each catch so the next cast comes sooner. "
-            "<b>Horse</b> mounts and dismounts (Ctrl + the mount key: G unless you change it on the "
-            "Fishing tab). <b>Armor</b> right-clicks a spare "
-            "armor in the inventory, which swaps it with the worn one. An armor takes "
-            "<b>two slots: one column, two rows</b>.")
+            tr("Quick skip (optional)"),
+            tr("Ends the fishing animation after each catch so the next cast comes sooner. <b>Horse</b> "
+               "mounts and dismounts (Ctrl + the mount key: G unless you change it on the Fishing tab). "
+               "<b>Armor</b> right-clicks a spare armor in the inventory, which swaps it with the worn "
+               "one. An armor takes <b>two slots: one column, two rows</b>."))
         group = QButtonGroup(self)
-        for key, text in (("off", "Off — wait for the animation"), ("horse", "Horse"),
-                          ("armor", "Armor (needs a spare armor in the inventory)")):
-            rb = QRadioButton(text)
+        for key, text in (("off", N_("Off — wait for the animation")), ("horse", N_("Horse")),
+                          ("armor", N_("Armor (needs a spare armor in the inventory)"))):
+            rb = QRadioButton(i18n.local(text))
             group.addButton(rb)
             rb.toggled.connect(lambda on, k=key: on and self._set_quick_skip(k))
             self._qs_radios[key] = rb
@@ -4188,18 +4264,19 @@ class SetupWizard(QDialog):
         al = QVBoxLayout(self._armor_box)
         al.setContentsMargins(24, 4, 0, 0)
         al.setSpacing(6)
-        note = QLabel("Show the armor's inventory page in the game, then click <b>Spare Armor</b> and the "
-                      "spare armor (not the one you wear). Set the page tabs first (Inventory step).")
+        note = QLabel(tr("Show the armor's inventory page in the game, then click <b>Spare Armor</b> "
+                         "and the spare armor (not the one you wear). Set the page tabs first "
+                         "(Inventory step)."))
         note.setProperty("class", "WizBody")
         note.setWordWrap(True)
         note.setTextFormat(Qt.RichText)
         al.addWidget(note)
-        al.addWidget(self._pill("armor", "Spare Armor", optional=False))
+        al.addWidget(self._pill("armor", tr("Spare Armor"), optional=False))
         l.addWidget(self._armor_box)
         l.addWidget(self._status_label("quick_skip"))
         l.addWidget(self._picture("armor_slot"))
         g = guide_button(lambda: open_guide(self, "quick_skip"))
-        g.setText("  Open this in the guide")
+        g.setText(tr("  Open this in the guide"))
         l.addWidget(g, 0, Qt.AlignLeft)
         l.addStretch(1)
         return w
@@ -4223,14 +4300,14 @@ class SetupWizard(QDialog):
 
     def _build_grid(self) -> QWidget:
         w, l = self._page(
-            "Open the puzzle window",
-            "Open the <b>Fish Puzzle</b> window in every game client, away from the middle of the "
-            "screen (the game opens its dialogs there). The bot finds the window by itself in each "
-            "client, wherever you put it, and takes the grid and both crate slots from it; nothing "
-            "needs to be set here.<br><br>Only if the bot reports that it cannot find the window "
-            "(a server whose puzzle looks different): press <b>Define Grid</b> and lay the ghost grid "
-            "exactly on the 24 cells, then press Enter (Esc cancels).")
-        btn = QPushButton("  Define Grid")
+            tr("Open the puzzle window"),
+            tr("Open the <b>Fish Puzzle</b> window in every game client, away from the middle of the "
+               "screen (the game opens its dialogs there). The bot finds the window by itself in each "
+               "client, wherever you put it, and takes the grid and both crate slots from it; nothing "
+               "needs to be set here.<br><br>Only if the bot reports that it cannot find the window (a "
+               "server whose puzzle looks different): press <b>Define Grid</b> and lay the ghost grid "
+               "exactly on the 24 cells, then press Enter (Esc cancels)."))
+        btn = QPushButton(tr("  Define Grid"))
         btn.setProperty("class", "Btn")
         btn.setIcon(make_icon("grid", 12, C["text"]))
         btn.setCursor(Qt.PointingHandCursor)
@@ -4239,48 +4316,48 @@ class SetupWizard(QDialog):
         l.addWidget(self._status_label("grid"))
         l.addWidget(self._picture("jigsaw_grid"))
         g = guide_button(lambda: open_guide(self, "jigsaw_layout"))
-        g.setText("  Where to put the puzzle window")
+        g.setText(tr("  Where to put the puzzle window"))
         l.addWidget(g, 0, Qt.AlignLeft)
         l.addStretch(1)
         return w
 
     def _build_confirm_jigsaw(self) -> QWidget:
         w, l = self._page(
-            "The crate's Yes button",
-            "Open a puzzle crate by hand so the game asks <i>open the crate?</i>. While that dialog "
-            "is up, click <b>Confirm</b> below and then the dialog's <b>Yes</b> button in the "
-            "game. Fishing uses the same point for its drop dialog.")
-        l.addWidget(self._pill("confirm", "Confirm", optional=False))
+            tr("The crate's Yes button"),
+            tr("Open a puzzle crate by hand so the game asks <i>open the crate?</i>. While that dialog "
+               "is up, click <b>Confirm</b> below and then the dialog's <b>Yes</b> button in the game. "
+               "Fishing uses the same point for its drop dialog."))
+        l.addWidget(self._pill("confirm", tr("Confirm"), optional=False))
         l.addWidget(self._status_label("confirm"))
         l.addWidget(self._picture("jigsaw_confirm"))
         l.addSpacing(6)
-        pages = QLabel("The solver also needs the inventory page tabs: it searches them for crates "
-                       "to refill the crate slots and does not play while every page is full. "
-                       "Page 1 is required; set the further pages your client has:")
+        pages = QLabel(tr("The solver also needs the inventory page tabs: it searches them for crates "
+                          "to refill the crate slots and does not play while every page is full. Page 1 "
+                          "is required; set the further pages your client has:"))
         pages.setProperty("class", "WizBody")
         pages.setWordWrap(True)
         l.addWidget(pages)
         row = QHBoxLayout()
         row.setSpacing(8)
         for n in (1, 2, 3, 4):
-            row.addWidget(self._pill(f"page{n}", f"Page {n}", optional=n > 1), 1)
+            row.addWidget(self._pill(f"page{n}", tr("Page {n}", n=n), optional=n > 1), 1)
         l.addLayout(row)
         g = guide_button(lambda: open_guide(self, "jigsaw_confirm"))
-        g.setText("  Open this in the guide")
+        g.setText(tr("  Open this in the guide"))
         l.addWidget(g, 0, Qt.AlignLeft)
         l.addStretch(1)
         return w
 
     def _build_crates(self) -> QWidget:
-        w, l = self._page("Which crates to open", "")
+        w, l = self._page(tr("Which crates to open"), "")
         group = QButtonGroup(self)
         for key, text, tip in JigsawTab.PRIORITIES:
-            rb = QRadioButton(text)
+            rb = QRadioButton(i18n.local(text))
             group.addButton(rb)
             rb.toggled.connect(lambda on, k=key: on and self._set_priority(k))
             self._radios[key] = rb
             l.addWidget(rb)
-            d = QLabel(tip)
+            d = QLabel(i18n.local(tip))
             d.setProperty("class", "Hint")
             d.setWordWrap(True)
             d.setStyleSheet("padding-left: 24px;")
@@ -4295,12 +4372,12 @@ class SetupWizard(QDialog):
             rb.setChecked(True)      # the tab's own handler saves it
 
     def _build_ready(self) -> QWidget:
-        w, l = self._page("Ready?", "")
+        w, l = self._page(tr("Ready?"), "")
         l.addWidget(self._status_label("ready"))
         start_hint = QLabel(
-            f"Press <b>Finish</b>, then <b>START {'JIGSAW' if self.mode == MODE_JIGSAW else 'FISHING'}</b> "
-            "at the top of the Dashboard. <b>F5</b> pauses and resumes at any time, also while the "
-            "game has the focus.")
+            tr("Press <b>Finish</b>, then <b>START {what}</b> at the top of the Dashboard. <b>F5</b> "
+               "pauses and resumes at any time, also while the game has the focus.",
+               what=tr('JIGSAW') if self.mode == MODE_JIGSAW else tr('FISHING')))
         start_hint.setProperty("class", "WizBody")
         start_hint.setWordWrap(True)
         start_hint.setTextFormat(Qt.RichText)
@@ -4335,7 +4412,7 @@ class SetupWizard(QDialog):
                 box.setChecked(target.isChecked())
                 box.blockSignals(False)
         if hasattr(self, "_qty") and not self._qty.hasFocus():
-            self._qty.setText(win.settings.bait_qty_input.text())
+            self._qty.setText(i18n.local(win.settings.bait_qty_input.text()))
         prio = win.jigsaw_tab.priority()
         for key, rb in self._radios.items():
             if rb.isChecked() != (key == prio):
@@ -4363,58 +4440,59 @@ class SetupWizard(QDialog):
         n_sel = len(win.selected_window_names())
         st = self._status
         if "windows" in st:
-            st["windows"].setText(self._ok(f"{n_sel} window(s) selected") if n_sel
-                                  else self._bad("No window selected yet"))
+            st["windows"].setText(self._ok(tr("{n_sel} window(s) selected", n_sel=n_sel)) if n_sel
+                                  else self._bad(tr("No window selected yet")))
         if "pages" in st:
-            st["pages"].setText(self._ok("Page 1 is set") if cfg.get("inv_page_1_pos")
-                                else self._bad("Page 1 is not set yet"))
+            st["pages"].setText(self._ok(tr("Page 1 is set")) if cfg.get("inv_page_1_pos")
+                                else self._bad(tr("Page 1 is not set yet")))
         if "bait" in st:
             keys = win.settings.selectedBaitKeys()
-            st["bait"].setText(self._ok(f"{len(keys)} bait key(s) × {win.config.get('bait_quantity', 200)}")
-                               if keys else self._bad("Tick at least one bait key"))
+            st["bait"].setText(self._ok(tr("{n_keys} bait key(s) × {get}",
+                                           n_keys=len(keys), get=win.config.get('bait_quantity', 200)))
+                               if keys else self._bad(tr("Tick at least one bait key")))
         if "fish" in st:
             drops = any(a == "drop" for a in cfg.get("fish_actions", {}).values())
             if not cfg.get("auto_fish_handling"):
-                st["fish"].setText(self._ok("Off — everything is kept"))
+                st["fish"].setText(self._ok(tr("Off — everything is kept")))
             elif drops and not cfg.get("confirm_button_pos"):
-                st["fish"].setText(self._bad("Some fish are set to drop: set Confirm"))
+                st["fish"].setText(self._bad(tr("Some fish are set to drop: set Confirm")))
             else:
-                st["fish"].setText(self._ok("Automatic handling is on"))
+                st["fish"].setText(self._ok(tr("Automatic handling is on")))
         if "quick_skip" in st:
             problem = win._armor_skip_problem()
-            st["quick_skip"].setText(self._bad(problem) if problem else
-                                     self._ok({"off": "Off", "horse": "Horse: no position needed",
+            st["quick_skip"].setText(self._bad(i18n.local(problem)) if problem else
+                                     self._ok(i18n.local({"off": "Off", "horse": "Horse: no position needed",
                                                "armor": "Spare armor is set" + (f" (inventory page {cfg['armor_slot_page']})"
                                                          if cfg.get("armor_slot_page") else "")}
-                                              [choice]))
+                                              [choice])))
         if "grid" in st:
             if auto_grid(cfg):
-                st["grid"].setText(self._ok("Found by itself in each window"
-                                            + (" (a defined grid is the fallback)"
+                st["grid"].setText(self._ok(tr("Found by itself in each window")
+                                            + (tr(" (a defined grid is the fallback)")
                                                if valid_grid_bounds(cfg.get("jigsaw_grid_bounds")) else "")))
             else:
-                st["grid"].setText(self._ok("The grid is set") if valid_grid_bounds(cfg.get("jigsaw_grid_bounds"))
-                                   else self._bad("The grid is not set yet"))
+                st["grid"].setText(self._ok(tr("The grid is set")) if valid_grid_bounds(cfg.get("jigsaw_grid_bounds"))
+                                   else self._bad(tr("The grid is not set yet")))
         if "confirm" in st:
             confirm_ok, page_ok = bool(cfg.get("confirm_button_pos")), bool(cfg.get("inv_page_1_pos"))
-            st["confirm"].setText(self._ok("Confirm and Page 1 are set") if confirm_ok and page_ok
-                                  else self._bad("Confirm is not set yet" if not confirm_ok
-                                                 else "Page 1 is not set yet"))
+            st["confirm"].setText(self._ok(tr("Confirm and Page 1 are set")) if confirm_ok and page_ok
+                                  else self._bad(tr("Confirm is not set yet") if not confirm_ok
+                                                 else tr("Page 1 is not set yet")))
         if "solver" in st:
             state = win.solver_cache_manager.state()
             text = SolverCacheManager.describe(state)
-            st["solver"].setText(self._ok(text) if state == "ready" else
-                                 self._wait(text) if state == "building" else self._bad(text))
+            st["solver"].setText(self._ok(i18n.local(text)) if state == "ready" else
+                                 self._wait(text) if state == "building" else self._bad(i18n.local(text)))
         if "ready" in st:
             lines = []
             for key, (label, state, tip) in items.items():
                 fmt = self._ok if state == "ok" else self._wait if state == "wait" else self._bad
                 lines.append(fmt(f"{label}: {tip}"))
             if all(state == "ok" for _l, state, _t in items.values()):
-                lines.append("<br><b>Everything is set.</b>")
+                lines.append(N_("<br><b>Everything is set.</b>"))
             else:
-                lines.append("<br>Click a step marked ! at the top to go back to it, or fix it later on the tabs.")
-            st["ready"].setText("<br>".join(lines))
+                lines.append(N_("<br>Click a step marked ! at the top to go back to it, or fix it later on the tabs."))
+            st["ready"].setText(i18n.local("<br>".join(lines)))
         self._paint_chips()
 
 
@@ -4498,7 +4576,7 @@ class SolverCacheManager(QObject):
                 return
             if self._cache_exists():
                 self._state = "ready"
-                self.state_changed.emit("ready", "Solver cache ready.")
+                self.state_changed.emit("ready", N_("Solver cache ready."))
                 return
             self._state = "building"
             self._error = ""
@@ -4509,7 +4587,7 @@ class SolverCacheManager(QObject):
             self._thread.start()
         self.state_changed.emit(
             "building",
-            "Building solver cache. This may take 1–5 minutes — please wait..."
+            N_("Building solver cache. This may take 1–5 minutes — please wait...")
         )
 
     def _run_build(self) -> None:
@@ -4520,7 +4598,7 @@ class SolverCacheManager(QObject):
             cache_dir = cache_location.cache_dir(create=True)
             os.makedirs(cache_dir, exist_ok=True)
             os.environ["JIGSAW_SOLVER_CACHE_DIR"] = cache_dir
-            self._set_progress(0.01, "Loading the solver")
+            self._set_progress(0.01, tr("Loading the solver"))
             # Importing deterministic also imports numba / numpy. The first
             # call to get_solver() runs load_cache() if a file is present, or
             # else _run_numba() to compute the table from scratch.
@@ -4536,11 +4614,11 @@ class SolverCacheManager(QObject):
             diag.exc()
             self._state = "failed"
             self._error = str(exc)
-            self.state_changed.emit("failed", f"Cache build failed: {exc}")
+            self.state_changed.emit("failed", T("Cache build failed: {error}", error=exc))
             return
         self._state = "ready"
         self._set_progress(1.0, "")
-        self.state_changed.emit("ready", "Solver cache ready.")
+        self.state_changed.emit("ready", N_("Solver cache ready."))
 
 
 def native_rect_to_logical(left: int, top: int, w: int, h: int,
@@ -4674,11 +4752,12 @@ class JigsawGridOverlay(QWidget):
         p.drawRect(10, 10, 490, 78)
         p.setPen(QColor("#FFFFFF"))
         p.setFont(QFont("Courier New", 9, QFont.Bold))
-        p.drawText(22, 30, "Drag grid to align.  Drag bottom-right corner to resize.")
-        p.drawText(22, 48, f"Target: {self._target_name}")
+        p.drawText(22, 30, tr("Drag grid to align.  Drag bottom-right corner to resize."))
+        p.drawText(22, 48, tr("Target: {target_name}", target_name=self._target_name))
         p.setPen(QColor("#FFD700"))
         p.setFont(QFont("Courier New", 9))
-        p.drawText(22, 72, f"x={gx} y={gy} w={gw} h={gh}    Enter = confirm   Esc = cancel")
+        p.drawText(22, 72, tr("x={gx} y={gy} w={gw} h={gh}    Enter = confirm   Esc = cancel",
+                              gx=gx, gy=gy, gw=gw, gh=gh))
 
     def mousePressEvent(self, ev) -> None:
         if ev.button() != Qt.LeftButton:
@@ -4739,14 +4818,14 @@ class JigsawTab(QWidget):
     retry_cache = Signal()
 
     PRIORITIES = [
-        ("normal_first", "Normal crates only",
-         "Only normal crates are opened. An empty crate slot is refilled from the inventory pages."),
-        ("special_first", "Special crates first",
-         "Special crates are used while there are any, then normal ones. A normal crate is opened "
-         "instead on a board where the 3x2 piece of a special crate has no room."),
-        ("special_when_better", "Special crate only where its 3x2 piece saves rounds",
-         "A special crate always gives the 3x2 piece. It is opened only on boards where that piece is "
-         "expected to save at least one round (or when no normal crate is left)."),
+        ("normal_first", N_("Normal crates only"),
+         N_("Only normal crates are opened. An empty crate slot is refilled from the inventory pages.")),
+        ("special_first", N_("Special crates first"),
+         N_("Special crates are used while there are any, then normal ones. A normal crate is opened "
+         "instead on a board where the 3x2 piece of a special crate has no room.")),
+        ("special_when_better", N_("Special crate only where its 3x2 piece saves rounds"),
+         N_("A special crate always gives the 3x2 piece. It is opened only on boards where that piece is "
+         "expected to save at least one round (or when no normal crate is left).")),
     ]
 
     def __init__(self, parent: Optional[QWidget] = None):
@@ -4756,7 +4835,7 @@ class JigsawTab(QWidget):
         layout.setSpacing(10)
 
         # --- Puzzle setup ---------------------------------------------------
-        setup = Card("Puzzle Setup")
+        setup = Card(tr("Puzzle Setup"))
         self.jigsaw_guide_btn = guide_button(lambda: open_guide(self, "jigsaw_grid"))
         setup.addAction(self.jigsaw_guide_btn)
         grid = QGridLayout()
@@ -4764,7 +4843,7 @@ class JigsawTab(QWidget):
         grid.setVerticalSpacing(8)
 
         self.grid_info_label = QLabel("")
-        self.define_grid_btn = QPushButton("  Define Grid")
+        self.define_grid_btn = QPushButton(tr("  Define Grid"))
         self.define_grid_btn.setProperty("class", "Btn")
         self.define_grid_btn.setIcon(make_icon("grid", 12, C["text"]))
         self.define_grid_btn.setCursor(Qt.PointingHandCursor)
@@ -4772,7 +4851,7 @@ class JigsawTab(QWidget):
         self.define_grid_btn.clicked.connect(self.define_grid.emit)
 
         self.confirm_info_label = QLabel("")
-        self.set_confirm_btn = QPushButton("  Set Confirm")
+        self.set_confirm_btn = QPushButton(tr("  Set Confirm"))
         self.set_confirm_btn.setProperty("class", "Btn")
         self.set_confirm_btn.setIcon(make_icon("target", 12, C["text"]))
         self.set_confirm_btn.setCursor(Qt.PointingHandCursor)
@@ -4780,20 +4859,20 @@ class JigsawTab(QWidget):
         self.set_confirm_btn.clicked.connect(self.set_confirm.emit)
 
         for r, (caption, label, btn, hint) in enumerate((
-            ("PUZZLE GRID", self.grid_info_label, self.define_grid_btn,
-             "Found by itself in every game window, wherever the Fish Puzzle window is. Define Grid "
-             "only if the bot reports it cannot find the window (a server with another look)."),
-            ("CONFIRM (YES)", self.confirm_info_label, self.set_confirm_btn,
-             "Open a crate by hand; while the 'open the crate?' dialog is up, capture its Yes button. "
-             "Shared with Fishing (Positions tab)."),
+            (N_("PUZZLE GRID"), self.grid_info_label, self.define_grid_btn,
+             N_("Found by itself in every game window, wherever the Fish Puzzle window is. Define Grid "
+             "only if the bot reports it cannot find the window (a server with another look).")),
+            (N_("CONFIRM (YES)"), self.confirm_info_label, self.set_confirm_btn,
+             N_("Open a crate by hand; while the 'open the crate?' dialog is up, capture its Yes button. "
+             "Shared with Fishing (Positions tab).")),
         )):
-            cap = QLabel(caption)
+            cap = QLabel(i18n.local(caption))
             cap.setProperty("class", "ColHead")
-            cap.setFixedWidth(100)
+            cap.setMinimumWidth(100)
             grid.addWidget(cap, r * 2, 0)
             grid.addWidget(label, r * 2, 1)
             grid.addWidget(btn, r * 2, 2)
-            h = QLabel(hint)
+            h = QLabel(i18n.local(hint))
             h.setWordWrap(True)
             h.setStyleSheet(f"color: {C['text_mute']}; font-family: {MONO}; font-size: 11px;")
             grid.addWidget(h, r * 2 + 1, 1, 1, 2)
@@ -4802,19 +4881,19 @@ class JigsawTab(QWidget):
         layout.addWidget(setup)
 
         # --- Crates ---------------------------------------------------------
-        crates = Card("Which Crates to Open")
+        crates = Card(tr("Which Crates to Open"))
         self._priority_group = QButtonGroup(self)
         self.priority_radios: Dict[str, QRadioButton] = {}
         self.priority_descs: Dict[str, QLabel] = {}
         for key, text, tip in self.PRIORITIES:
-            rb = QRadioButton(text)
-            rb.setToolTip(tip)
+            rb = QRadioButton(i18n.local(text))
+            rb.setToolTip(i18n.local(tip))
             self._priority_group.addButton(rb)
             self.priority_radios[key] = rb
             crates.body_layout.addWidget(rb)
             # Only the chosen strategy's explanation is shown (the others are
             # in the tooltips), so all three choices fit the first screen.
-            d = QLabel(tip)
+            d = QLabel(i18n.local(tip))
             d.setWordWrap(True)
             d.setStyleSheet(f"color: {C['text_mute']}; font-family: {MONO}; font-size: 11px; "
                             f"padding-left: 24px;")
@@ -4826,7 +4905,7 @@ class JigsawTab(QWidget):
         self._priority_group.buttonToggled.connect(self._on_priority_toggled)
 
         # --- Solver cache ---------------------------------------------------
-        cache = Card("Solver Move Table")
+        cache = Card(tr("Solver Move Table"))
         crl = QHBoxLayout()
         crl.setSpacing(10)
         self.cache_dot = QLabel("●")
@@ -4836,15 +4915,15 @@ class JigsawTab(QWidget):
         self.cache_status_label.setWordWrap(True)
         self.cache_status_label.setStyleSheet(f"color: {C['text_dim']}; font-family: {MONO}; font-size: 12px;")
         crl.addWidget(self.cache_status_label, 1)
-        self.retry_cache_btn = QPushButton("  Retry")
+        self.retry_cache_btn = QPushButton(tr("  Retry"))
         self.retry_cache_btn.setProperty("class", "Btn")
         self.retry_cache_btn.setIcon(make_icon("refresh", 12, C["text"]))
         self.retry_cache_btn.setCursor(Qt.PointingHandCursor)
         self.retry_cache_btn.clicked.connect(self.retry_cache.emit)
         crl.addWidget(self.retry_cache_btn)
         cache.body_layout.addLayout(crl)
-        cache_hint = QLabel("Built once on this PC (1–5 minutes, ~150 MB) the first time Jigsaw mode is "
-                            "selected, then loaded from disk.")
+        cache_hint = QLabel(tr("Built once on this PC (1–5 minutes, ~150 MB) the first time Jigsaw mode "
+                               "is selected, then loaded from disk."))
         cache_hint.setWordWrap(True)
         cache_hint.setStyleSheet(f"color: {C['text_mute']}; font-family: {MONO}; font-size: 11px;")
         cache.body_layout.addWidget(cache_hint)
@@ -4863,17 +4942,17 @@ class JigsawTab(QWidget):
         big = f"font-family: {MONO}; font-size: 13px; font-weight: 600;"
         ok = valid_grid_bounds(bounds)
         if auto:
-            self.grid_info_label.setText("✓ automatic" + (" (+ defined grid as fallback)" if ok else ""))
+            self.grid_info_label.setText("✓ automatic" + (N_(" (+ defined grid as fallback)") if ok else ""))
             self.grid_info_label.setStyleSheet(f"color: {C['green']}; {big}")
         elif ok:
             x, y, w, h = [int(v) for v in bounds]
-            self.grid_info_label.setText(f"✓ x={x} y={y} w={w} h={h}")
+            self.grid_info_label.setText(tr("✓ x={x} y={y} w={w} h={h}", x=x, y=y, w=w, h=h))
             self.grid_info_label.setStyleSheet(f"color: {C['green']}; {big}")
         elif bounds:
-            self.grid_info_label.setText("✗ invalid — define it again")
+            self.grid_info_label.setText(tr("✗ invalid — define it again"))
             self.grid_info_label.setStyleSheet(f"color: {C['red']}; {big}")
         else:
-            self.grid_info_label.setText("✗ not defined")
+            self.grid_info_label.setText(tr("✗ not defined"))
             self.grid_info_label.setStyleSheet(f"color: {C['orange']}; {big}")
 
     def setConfirm(self, pos) -> None:
@@ -4882,7 +4961,7 @@ class JigsawTab(QWidget):
             self.confirm_info_label.setText(f"✓ ({pos[0]}, {pos[1]})")
             self.confirm_info_label.setStyleSheet(f"color: {C['green']}; {big}")
         else:
-            self.confirm_info_label.setText("✗ not set")
+            self.confirm_info_label.setText(tr("✗ not set"))
             self.confirm_info_label.setStyleSheet(f"color: {C['red']}; {big}")
 
     def setPriority(self, priority: str) -> None:
@@ -4900,7 +4979,7 @@ class JigsawTab(QWidget):
     def setCache(self, state: str, message: str) -> None:
         color = {"ready": C["green"], "building": C["orange"], "missing": C["text_mute"]}.get(state, C["red"])
         self.cache_dot.setStyleSheet(f"color: {color}; font-size: 18px;")
-        self.cache_status_label.setText(message or SolverCacheManager.describe(state))
+        self.cache_status_label.setText(i18n.local(message or SolverCacheManager.describe(state)))
         self.retry_cache_btn.setVisible(state == "failed")
 
     def setSetupEnabled(self, enabled: bool) -> None:
@@ -4950,10 +5029,11 @@ class JigsawRunner(QObject):
     Has no window of its own: progress goes to the Dashboard's window rows,
     with the same row index (and W number) as in Fishing mode."""
 
-    status_line = Signal(int, str)
+    status_line = Signal(int, object)   # bot_id, message (i18n.Msg: English, shown translated)
     progress_line = Signal(int, int)
     stopped = Signal(int, object)  # bot_id, bot instance
     paused_changed = Signal(int, bool)
+    problem = Signal(int, object)   # bot_id, why it paused or stopped by itself
     setting_learned = Signal(str, object)   # a position / fact a worker found once: saved
 
     STOP_GRACE_MS = 5000     # after STOP, workers that still run are let go (UI unlocked)
@@ -4968,6 +5048,7 @@ class JigsawRunner(QObject):
         self.stats: Dict[int, Dict[str, int]] = {i: {"crates": 0, "boards": 0} for i in range(MAX_WINDOWS)}
         self.status_line.connect(self._on_status)
         self.progress_line.connect(self._on_progress)
+        self.problem.connect(lambda i, text: self.win.alert_problem(i, text))
         self.stopped.connect(self._on_stopped)
         self.paused_changed.connect(self._on_paused_changed)
         self.setting_learned.connect(self._on_setting_learned)
@@ -5016,7 +5097,7 @@ class JigsawRunner(QObject):
             return True
         diag.log("GUI", f"jigsaw start refused: {problem.what} point {problem.point} on the {problem.lies_on}",
                  tag="Jigsaw")
-        show_help(self.win, problem.help_topic, problem=problem.message, title="Move the puzzle window")
+        show_help(self.win, problem.help_topic, problem=i18n.local(problem.message), title=tr("Move the puzzle window"))
         return False
 
     def start(self) -> bool:
@@ -5026,39 +5107,42 @@ class JigsawRunner(QObject):
         if not cache.is_ready():
             state = cache.state()
             if state == "building":
-                QMessageBox.information(win, "Solver still preparing",
-                                        "The solver's move table is still being built. "
-                                        "Start again when the Solver chip turns green.")
+                QMessageBox.information(win, tr("Solver still preparing"),
+                                        tr("The solver's move table is still being built. Start again "
+                                           "when the Solver chip turns green."))
             else:
                 cache.ensure_build()
-                QMessageBox.warning(win, "Solver not ready",
-                                    f"The solver's move table is not available ({state}). "
-                                    "A new build was started — see the JIGSAW tab.")
+                QMessageBox.warning(win, tr("Solver not ready"),
+                                    tr("The solver's move table is not available ({state}). A new build "
+                                       "was started — see the JIGSAW tab.",
+                                       state=state))
             return False
         if win.bots:
-            QMessageBox.warning(win, "Fishing running", "Stop fishing before starting the jigsaw solver.")
+            QMessageBox.warning(win, tr("Fishing running"), tr("Stop fishing before starting the jigsaw solver."))
             return False
         rows = win.dashboard.window_rows
         selected = [(i, r.selectedWindow()) for i, r in enumerate(rows) if r.selectedWindow()]
         if not selected:
-            QMessageBox.warning(win, "No window selected", "Select at least one game window first.")
+            QMessageBox.warning(win, tr("No window selected"), tr("Select at least one game window first."))
             return False
         if not win.config.get("confirm_button_pos"):
-            show_help(win, "jigsaw_confirm", title="Confirm point not set",
-                      problem="The bot needs the Yes button of the game's 'open the crate?' dialog. Open a "
-                              "crate by hand, and while the dialog is up press Set Confirm (JIGSAW "
-                              "tab) and click Yes.")
+            show_help(win, "jigsaw_confirm", title=tr("Confirm point not set"),
+                      problem=tr("The bot needs the Yes button of the game's 'open the crate?' dialog. "
+                                 "Open a crate by hand, and while the dialog is up press Set Confirm "
+                                 "(JIGSAW tab) and click Yes."))
             return False
         if not grid_ready(win.config):
-            show_help(win, "jigsaw_grid", title="Puzzle grid not set",
-                      problem="The bot needs to know where the puzzle grid is. Press Define Grid (JIGSAW tab) "
-                              "and lay the ghost grid exactly on the 24 cells of the Fish Puzzle window.")
+            show_help(win, "jigsaw_grid", title=tr("Puzzle grid not set"),
+                      problem=tr("The bot needs to know where the puzzle grid is. Press Define Grid "
+                                 "(JIGSAW tab) and lay the ghost grid exactly on the 24 cells of the "
+                                 "Fish Puzzle window."))
             return False
         if not win.config.get("inv_page_1_pos"):
-            show_help(win, "inventory_tabs", title="Inventory pages not set",
-                      problem="The solver needs the inventory page tabs: it searches them for crates and "
-                              "checks that the inventory has room for the rewards. POSITIONS tab → click "
-                              "Page 1, then the first inventory tab in the game (and the further pages).")
+            show_help(win, "inventory_tabs", title=tr("Inventory pages not set"),
+                      problem=tr("The solver needs the inventory page tabs: it searches them for crates "
+                                 "and checks that the inventory has room for the rewards. POSITIONS tab "
+                                 "→ click Page 1, then the first inventory tab in the game (and the "
+                                 "further pages)."))
             return False
         all_windows = {n: w for n, w in WindowManager.get_all_windows()}
         if win._report_gone_windows(selected, all_windows):
@@ -5073,7 +5157,7 @@ class JigsawRunner(QObject):
             from jigsaw_bot import JigsawBot
         except Exception as e:
             diag.exc()
-            QMessageBox.critical(win, "Jigsaw unavailable", f"Could not load jigsaw solver:\n{e}")
+            QMessageBox.critical(win, tr("Jigsaw unavailable"), tr("Could not load jigsaw solver:\n{e}", e=e))
             return False
 
         # Workers from the previous run must be gone, or two would drive the
@@ -5086,9 +5170,9 @@ class JigsawRunner(QObject):
         self._old_threads = [t for t in list(self._threads.values()) + self._old_threads if t.is_alive()]
         win._stopping_threads = [t for t in win._stopping_threads if t.is_alive()]
         if self._old_threads or win._stopping_threads:
-            QMessageBox.information(win, "Still stopping",
-                                    "The previous run is still finishing its last action. "
-                                    "Try again in a moment.")
+            QMessageBox.information(win, tr("Still stopping"),
+                                    tr("The previous run is still finishing its last action. Try again "
+                                       "in a moment."))
             return False
 
         self.bots.clear()
@@ -5112,6 +5196,7 @@ class JigsawRunner(QObject):
             # is not mistaken for the worker running there now.
             bot.on_bot_stop = lambda _worker_id, i=bot_id, b=bot: self.stopped.emit(i, b)
             bot.on_setting_learned = self.setting_learned.emit
+            bot.on_problem = lambda text, i=bot_id: self.problem.emit(i, text)
             thread = threading.Thread(target=bot.start, daemon=True, name=f"JigsawBot-{bot_id + 1}")
             self.bots[bot_id] = bot
             self._threads[bot_id] = thread
@@ -5119,12 +5204,12 @@ class JigsawRunner(QObject):
             win._open_debug_windows(("jigsaw", bot_id), [JigsawSolverDebugWindow], bot)
             thread.start()
             row = rows[bot_id]
-            row.setStatus("active", "RUNNING")
+            row.setStatus("active", tr("RUNNING"))
             row.setMessage("", lock=False)
             row.setBait(0)
             row.setGames(0)
         win._on_activity_started(MODE_JIGSAW)
-        self._log(f"Started jigsaw solver on {len(self.bots)} window(s)")
+        self._log(T("Started jigsaw solver on {n} window(s)", n=len(self.bots)))
         return True
 
     def stop(self) -> None:
@@ -5134,9 +5219,9 @@ class JigsawRunner(QObject):
         for bot_id, bot in self.bots.items():
             bot.stop()
             row = self.win.dashboard.window_rows[bot_id]
-            row.setMessage("Stopped by user", lock=True)
-        self._log("Stopping jigsaw solver workers...")
-        self.win.dashboard.setStatus("Stopping…", "Waiting for the workers to finish their last move.",
+            row.setMessage(tr("Stopped by user"), lock=True)
+        self._log(N_("Stopping jigsaw solver workers..."))
+        self.win.dashboard.setStatus(tr("Stopping…"), tr("Waiting for the workers to finish their last move."),
                                      "paused")
         stopping = dict(self.bots)
         QTimer.singleShot(self.STOP_GRACE_MS, lambda: self._release_hung(stopping))
@@ -5150,7 +5235,7 @@ class JigsawRunner(QObject):
             return
         diag.log("GUI", f"jigsaw workers {[i + 1 for i in hung]} did not stop in time: released",
                  tag="Jigsaw")
-        self._log(f"W{', W'.join(str(i + 1) for i in hung)} did not stop in time; released")
+        self._log(T("{windows} did not stop in time; released", windows="W" + ", W".join(str(i + 1) for i in hung)))
         for i in hung:
             self.stopped.emit(i, self.bots[i])
 
@@ -5186,7 +5271,7 @@ class JigsawRunner(QObject):
         if self.bots.get(bot_id) is not bot:
             return  # stale notification from an earlier run
         row = self.win.dashboard.window_rows[bot_id]
-        row.setStatus("error", "STOPPED")
+        row.setStatus("error", tr("STOPPED"))
         row.setMessage(row.msg_lbl.text() or "Stopped", lock=True,   # keep why it stopped
                        kind=row.msg_lbl.property("kind") or "")
         self.bots.pop(bot_id, None)
@@ -5207,9 +5292,9 @@ class JigsawRunner(QObject):
         rows = self.win.dashboard.window_rows
         for i, b in self.bots.items():
             if getattr(b, "paused", False):
-                rows[i].setStatus("warn", "PAUSED")
+                rows[i].setStatus("warn", tr("PAUSED"))
             else:
-                rows[i].setStatus("active", "RUNNING")
+                rows[i].setStatus("active", tr("RUNNING"))
         # The button and the status say PAUSE while any window still runs
         # (what F5 / the button will do: pause_target); the chime still
         # tells when a window paused itself.
@@ -5221,15 +5306,16 @@ class JigsawRunner(QObject):
 
     def _on_status(self, bot_id: int, message: str) -> None:
         text = message.split("] ", 1)[1] if message.startswith("[W") and "] " in message else message
+        shown = i18n.local(i18n.untagged(message))
         if 0 <= bot_id < len(self.win.dashboard.window_rows):
             row = self.win.dashboard.window_rows[bot_id]
             if any(m in text for m in self._STOP_REASON_MARKERS):
-                row.setMessage(text, lock=True, kind="error")
+                row.setMessage(shown, lock=True, kind="error")
             else:
-                row.setMessage(text)
+                row.setMessage(shown)
         if self.win.status_log_window is not None:
             try:
-                self.win.status_log_window.add_message(message)
+                self.win.status_log_window.add_message(i18n.local(message))
             except Exception:
                 diag.exc()
 
@@ -5249,7 +5335,7 @@ class JigsawRunner(QObject):
         diag.log("GUI", message, tag="Jigsaw", depth=1)
         if self.win.status_log_window is not None:
             try:
-                self.win.status_log_window.add_message(f"[Jigsaw] {message}")
+                self.win.status_log_window.add_message(f"[Jigsaw] {i18n.local(message)}")
             except Exception:
                 diag.exc()
 
@@ -5262,7 +5348,7 @@ class DiagnosticLogDialog(QDialog):
 
     def __init__(self, parent: Optional[QWidget] = None):
         super().__init__(parent)
-        self.setWindowTitle("Diagnostic log")
+        self.setWindowTitle(tr("Diagnostic log"))
         self.setModal(False)
         self.resize(980, 560)
         layout = QVBoxLayout(self)
@@ -5295,7 +5381,7 @@ class DiagnosticLogDialog(QDialog):
             if path != self._path:
                 self._path, self._pos = path, 0
                 self.text.clear()
-                self.source_label.setText(f"Live: {path}")
+                self.source_label.setText(tr("Live: {path}", path=path))
             with open(path, "r", encoding="utf-8", errors="replace") as f:
                 f.seek(self._pos)
                 chunk = f.read()
@@ -5310,14 +5396,15 @@ class DiagnosticLogDialog(QDialog):
                     bar.setValue(bar.maximum())
         except Exception as e:
             diag.exc()
-            self.source_label.setText(f"Could not read the log: {e}")
+            self.source_label.setText(tr("Could not read the log: {e}", e=e))
 
     def _show_latest_zip(self) -> None:
         self._path, self._pos = None, 0
         latest = diag.latest_zip()
         if not latest:
             folder, _ = diag.location()
-            self.source_label.setText(f"No diagnostic session yet. Logs will be saved in: {folder}")
+            self.source_label.setText(tr("No diagnostic session yet. Logs will be saved in: {folder}",
+                                         folder=folder))
             self.text.setPlainText("")
             return
         import zipfile
@@ -5325,12 +5412,12 @@ class DiagnosticLogDialog(QDialog):
             with zipfile.ZipFile(latest) as zf:
                 name = next((n for n in zf.namelist() if n.endswith(diag.LOG_NAME)), None)
                 data = zf.read(name).decode("utf-8", "replace") if name else ""
-            self.source_label.setText(f"No session running. Newest finished session: {latest}")
+            self.source_label.setText(tr("No session running. Newest finished session: {latest}", latest=latest))
             self.text.setPlainText(data[-self.MAX_CHARS:])
             self.text.verticalScrollBar().setValue(self.text.verticalScrollBar().maximum())
         except Exception as e:
             diag.exc()
-            self.source_label.setText(f"Could not read {latest}: {e}")
+            self.source_label.setText(tr("Could not read {latest}: {e}", latest=latest, e=e))
 
     def done(self, result: int) -> None:
         # Esc / close both end here (closeEvent is not called for Esc): the
@@ -5355,32 +5442,37 @@ class FishbotWindow(QMainWindow):
     CAPTURE_TIMEOUT_MS = 60_000  # a position capture nobody finishes is cancelled
     QUIT_JOIN_BUDGET = 4.0       # seconds Quit waits for the workers to finish their last action
     _sig_bot_stopped = Signal(int, object) # bot_id, bot instance
+    _sig_player_took_mouse = Signal(str)   # why (bot thread → main thread)
     _sig_profile_learned = Signal(object)  # detection profile dict
     _sig_row_stats = Signal(int, int, int) # bot_id, games, bait
     _sig_bait = Signal(int, int)           # bot_id, bait
-    _sig_status_log = Signal(str)
+    _sig_status_log = Signal(object)       # message (i18n.Msg or str)
     _sig_diag_done = Signal(object, object)   # zip path or None, error or None
     _sig_diag_recovered = Signal(object)      # list of zips packed from crashed sessions
 
     STOP_REASON_TEXT = {
-        "manual": "Stopped by user",
-        "bait_depleted": "Bait used up",
-        "window_unavailable": "Game window closed",
-        "inventory_full": "All inventory pages full",
-        "error": "Stopped by an error",
-        "capture_unavailable": "Game window could not be seen",
-        "capture_overlap": "Game windows overlap",
-        "inventory_not_visible": "Inventory not found",
-        "false_detection": "Minigame falsely detected",
-        "fish_not_detected": "Fish not detected",
-        "no_bite": "No bite seen",
-        "keyboard_error": "Keys could not be sent",
-        "game_screen_lost": "Game screen lost (disconnect?)",
-        "repeated_error": "Repeated errors",
-        "drop_failing": "Drops keep failing",
-        "catch_not_recognized": "Catches not recognized",
-        "cursor_item": "Item may be on the cursor",
-        "quest_dialog": "Quest dialog not answered",
+        "manual": N_("Stopped by user"),
+        "bait_depleted": N_("Bait used up"),
+        "window_unavailable": N_("Game window closed"),
+        "inventory_full": N_("All inventory pages full"),
+        "error": N_("Stopped by an error"),
+        "capture_unavailable": N_("Game window could not be seen"),
+        "capture_overlap": N_("Game windows overlap"),
+        "inventory_not_visible": N_("Inventory not found"),
+        "false_detection": N_("Minigame falsely detected"),
+        "fish_not_detected": N_("Fish not detected"),
+        "no_bite": N_("No bite seen"),
+        "keyboard_error": N_("Keys could not be sent"),
+        "game_screen_lost": N_("Game screen lost (disconnect?)"),
+        "repeated_error": N_("Repeated errors"),
+        "drop_failing": N_("Drops keep failing"),
+        "catch_not_recognized": N_("Catches not recognized"),
+        "cursor_item": N_("Item may be on the cursor"),
+        "quest_dialog": N_("Quest dialog not answered"),
+        "input_blocked": N_("Run the bot as administrator"),
+        "not_the_bait": N_("Casts keep missing (not the bait?)"),
+        "character_moved": N_("Character moved?"),
+        "held_item": N_("Item on the cursor"),
     }
 
     # Defaults that mirror the Tk version's TimingSettingsWindow.DEFAULTS
@@ -5415,10 +5507,10 @@ class FishbotWindow(QMainWindow):
         # The third tab is the selected activity's own options page
         # (FISHING or JIGSAW); the others are shared.
         self.tabs_bar = TabsBar([
-            ("dashboard", "dashboard", "Dashboard"),
-            ("inventory", "target",    "Positions"),
-            ("activity",  "fish",      "Fishing"),
-            ("settings",  "settings",  "Settings"),
+            ("dashboard", "dashboard", N_("Dashboard")),
+            ("inventory", "target",    N_("Positions")),
+            ("activity",  "fish",      N_("Fishing")),
+            ("settings",  "settings",  N_("Settings")),
         ])
         self.tabs_bar.changed.connect(self._set_tab)
         root.addWidget(self.tabs_bar)
@@ -5519,7 +5611,7 @@ class FishbotWindow(QMainWindow):
         self.dashboard.reset_bait.connect(self._on_reset_bait_clicked)
         self.dashboard.window_changed.connect(self._on_window_changed)
         self.dashboard.help_requested.connect(
-            lambda topic, text: show_help(self, topic, problem=text, modal=False))
+            lambda topic, text: show_help(self, topic, problem=i18n.local(text), modal=False))
         self.inventory.set_coord.connect(self._begin_capture)
         self.inventory.unset_coord.connect(self._on_unset_coord)
         self.settings.open_fish_modal.connect(self.open_fish_modal)
@@ -5538,6 +5630,8 @@ class FishbotWindow(QMainWindow):
         self._f5_toggle.connect(self.toggle_pause_all)
         self._sig_capture_cancel.connect(self._cancel_capture)
         self._sig_bot_stopped.connect(self._on_bot_stopped_ui)
+        self._sig_player_took_mouse.connect(self._on_player_took_mouse_ui)
+        humanize.set_user_input_hook(self._player_took_mouse)
         self._sig_profile_learned.connect(self._on_profile_learned_ui)
         self._sig_row_stats.connect(self._apply_row_stats)
         self._sig_bait.connect(self._apply_bait)
@@ -5564,7 +5658,7 @@ class FishbotWindow(QMainWindow):
         # Window title and icon (taskbar, Alt+Tab, Task Manager's window list).
         # Disguised (disguise.py): the random name and a plain letter icon.
         disguised_as = disguise.active_name()
-        self.setWindowTitle(disguised_as or "Fishing Puzzle Player")
+        self.setWindowTitle(i18n.local(disguised_as or "Fishing Puzzle Player"))
         ico = get_resource_path("monkey.ico")
         if disguised_as:
             self.setWindowIcon(plain_letter_icon(disguised_as))
@@ -5599,26 +5693,27 @@ class FishbotWindow(QMainWindow):
         """Non-blocking notices about the configuration and the platform."""
         if disguise.LAST_ERROR and self.config.get(disguise.CONFIG_KEY):
             self.notice.show_notice(
-                "disguise", f"Disguise in Task Manager failed: {disguise.LAST_ERROR}", "warn")
+                "disguise", tr("Disguise in Task Manager failed: {last_error}", last_error=disguise.LAST_ERROR), "warn")
         if self._config_status == "corrupt":
             self.notice.show_notice(
-                "config", "Your settings file could not be read, so the defaults are used. The old file "
-                f"was kept as {os.path.basename(self.config_path)}.corrupt (send it to support if you "
-                "want it repaired).", "error")
+                "config", tr("Your settings file could not be read, so the defaults are used. The old "
+                             "file was kept as {basename}.corrupt (send it to support if you want it "
+                             "repaired).",
+                             basename=os.path.basename(self.config_path)), "error")
         elif self._config_fixed:
             self.notice.show_notice(
-                "config", "Some saved settings had invalid values and were reset to their defaults: "
+                "config", tr("Some saved settings had invalid values and were reset to their defaults: ")
                 + ", ".join(self._config_fixed[:6]) + ("…" if len(self._config_fixed) > 6 else ""), "warn")
         if self._config_status == "missing":
             self.notice.show_notice(
-                "welcome", "New here? The setup wizard (top right, highlighted) walks you through the "
-                "setup step by step.", "info", "Open setup")
+                "welcome", tr("New here? The setup wizard (top right, highlighted) walks you through "
+                              "the setup step by step."), "info", tr("Open setup"))
         app = QApplication.instance()
         if sys.platform.startswith("linux") and app is not None and app.platformName() == "wayland":
             self.notice.show_notice(
-                "wayland", "This window runs as a native Wayland window: the F5 hotkey and clicking a "
-                "position in the game may not be noticed. Start the program with QT_QPA_PLATFORM=xcb "
-                "(see docs/LINUX.md).", "warn")
+                "wayland", tr("This window runs as a native Wayland window: the F5 hotkey and clicking "
+                              "a position in the game may not be noticed. Start the program with "
+                              "QT_QPA_PLATFORM=xcb (see docs/LINUX.md)."), "warn")
 
     def _on_notice_action(self, key: str) -> None:
         if key == "welcome":
@@ -5700,24 +5795,24 @@ class FishbotWindow(QMainWindow):
             name, err = "pyautogui", str(e)
         if name == "interception":
             self.settings.setInputBackend(
-                "Interception driver",
-                "Interception kernel driver active — input is indistinguishable from a real mouse.",
+                tr("Interception driver"),
+                tr("Interception kernel driver active — input is indistinguishable from a real mouse."),
             )
         elif name == "uinput":
             self.settings.setInputBackend(
-                "virtual devices (uinput)",
-                "Virtual kernel mouse/keyboard (/dev/uinput) — input is indistinguishable from real devices.",
+                tr("virtual devices (uinput)"),
+                tr("Virtual kernel mouse/keyboard (/dev/uinput) — input is indistinguishable from real devices."),
             )
         elif name == "xtest":
-            tip = "XTest fallback (X11 injection; may be limited on Wayland desktops)."
+            tip = N_("XTest fallback (X11 injection; may be limited on Wayland desktops).")
             if err:
-                tip += f"\nuinput unavailable: {err}"
-            self.settings.setInputBackend("XTest (fallback)", tip)
+                tip = tr(tip) + "\n" + tr("uinput unavailable: {error}", error=err)
+            self.settings.setInputBackend(tr("XTest (fallback)"), i18n.local(tip))
         else:
-            tip = "PyAutoGUI fallback (SendInput-based)."
+            tip = N_("PyAutoGUI fallback (SendInput-based).")
             if err:
-                tip += f"\nInterception unavailable: {err}"
-            self.settings.setInputBackend("standard (PyAutoGUI)", tip)
+                tip = tr(tip) + "\n" + tr("Interception unavailable: {error}", error=err)
+            self.settings.setInputBackend(tr("standard (PyAutoGUI)"), i18n.local(tip))
 
     def _init_debug_ui(self) -> None:
         """DEBUG_MODE_EN: the Tk debug windows (debug_ui.py) per running bot,
@@ -5756,11 +5851,11 @@ class FishbotWindow(QMainWindow):
         self.guide_footer_btn = guide_button(lambda: open_guide(self))
         l.addWidget(self.guide_footer_btn)
 
-        self.report_btn = QPushButton("  Report a problem")
+        self.report_btn = QPushButton(tr("  Report a problem"))
         self.report_btn.setProperty("class", "BtnGhost")
         self.report_btn.setIcon(make_icon("folder", 12, C["text"]))
         self.report_btn.setCursor(Qt.PointingHandCursor)
-        self.report_btn.setToolTip("How to record a diagnostic log and send it to support")
+        self.report_btn.setToolTip(tr("How to record a diagnostic log and send it to support"))
         self.report_btn.clicked.connect(self.open_report_dialog)
         l.addWidget(self.report_btn)
 
@@ -5768,7 +5863,8 @@ class FishbotWindow(QMainWindow):
 
         # The address in a brighter color than the hint: 1 and l must not be
         # confused by someone typing it.
-        donations = QLabel(f"Donations · BTC · <span style='color:{C['text_dim']};'>{self.BTC_ADDRESS}</span>")
+        donations = QLabel(tr("Donations · BTC · <span style='color:{c};'>{btc_address}</span>",
+                              c=C['text_dim'], btc_address=self.BTC_ADDRESS))
         donations.setTextFormat(Qt.RichText)
         donations.setProperty("class", "Hint")
         donations.setTextInteractionFlags(Qt.TextSelectableByMouse)
@@ -5778,7 +5874,7 @@ class FishbotWindow(QMainWindow):
         copy_btn.setIcon(make_icon("copy", 11, C["text_mute"]))
         copy_btn.setProperty("class", "BtnGhost")
         copy_btn.setFixedSize(26, 26)
-        copy_btn.setToolTip("Copy BTC address")
+        copy_btn.setToolTip(tr("Copy BTC address"))
         copy_btn.setCursor(Qt.PointingHandCursor)
         copy_btn.clicked.connect(self._copy_btc)
         self._copy_btn = copy_btn
@@ -5788,18 +5884,18 @@ class FishbotWindow(QMainWindow):
     def open_report_dialog(self) -> None:
         """Explains how to send a useful bug report and offers the buttons."""
         box = QMessageBox(self)
-        box.setWindowTitle("Report a problem")
+        box.setWindowTitle(tr("Report a problem"))
         box.setIcon(QMessageBox.Information)
         on = bool(self.config.get("diagnostics_enabled"))
         box.setText(
-            "1. Turn on the diagnostic log" + (" (it is on)." if on else ".") + "\n"
-            "2. Start the bot and let the problem happen again, then stop it.\n"
-            "3. Send the newest .zip from the log folder on the Discord support server.\n\n"
-            "The log records what the bot did and saw, with screenshots of the game window when "
-            "something was not found. It contains no passwords.")
-        turn_on = None if on else box.addButton("Turn on diagnostic log", QMessageBox.ActionRole)
-        folder = box.addButton("Open log folder", QMessageBox.ActionRole)
-        discord = box.addButton("Discord", QMessageBox.ActionRole)
+            (tr("1. Turn on the diagnostic log (it is on).") if on else tr("1. Turn on the diagnostic log.")) + "\n"
+            + tr("2. Start the bot and let the problem happen again, then stop it.") + "\n"
+            + tr("3. Send the newest .zip from the log folder on the Discord support server.") + "\n\n"
+            + tr("The log records what the bot did and saw, with screenshots of the game window when "
+                 "something was not found. It contains no passwords."))
+        turn_on = None if on else box.addButton(tr("Turn on diagnostic log"), QMessageBox.ActionRole)
+        folder = box.addButton(tr("Open log folder"), QMessageBox.ActionRole)
+        discord = box.addButton(tr("Discord"), QMessageBox.ActionRole)
         box.addButton(QMessageBox.Close)
         box.exec()
         clicked = box.clickedButton()
@@ -5843,9 +5939,9 @@ class FishbotWindow(QMainWindow):
         self.inventory.setMode(mode)
         self._update_wizard_highlight()
         if mode == MODE_JIGSAW:
-            self.tabs_bar.setTabLabel("activity", "Jigsaw", "grid")
+            self.tabs_bar.setTabLabel("activity", tr("Jigsaw"), "grid")
         else:
-            self.tabs_bar.setTabLabel("activity", "Fishing", "fish")
+            self.tabs_bar.setTabLabel("activity", tr("Fishing"), "fish")
         self.tabs_bar.setModeTag(mode)
         self._set_tab(self.tabs_bar.active())
         for i, row in enumerate(self.dashboard.window_rows):
@@ -5875,9 +5971,9 @@ class FishbotWindow(QMainWindow):
         that was found closed, or EMPTY."""
         row = self.dashboard.window_rows[i]
         if self._row_window_gone(i):
-            row.setStatus("error", "NOT OPEN")
+            row.setStatus("error", tr("NOT OPEN"))
         else:
-            row.setStatus("idle", "SELECTED" if row.selectedWindow() else "EMPTY")
+            row.setStatus("idle", tr("SELECTED") if row.selectedWindow() else tr("EMPTY"))
 
     def _render_row_stats(self, i: int) -> None:
         """Shows row ``i``'s two counters for the selected activity."""
@@ -5898,26 +5994,26 @@ class FishbotWindow(QMainWindow):
         selected = self.selected_window_names()
         gone = [n for n in selected if n in getattr(self, "_gone_windows", ())]
         if gone:
-            items = [("windows", "Window", "bad",
-                      f"Not open any more: {', '.join(gone)}. Start the client and press Refresh, "
-                      "or clear the slot")]
+            items = [("windows", N_("Window"), "bad",
+                      T("Not open any more: {windows}. Start the client and press Refresh, or clear the slot",
+                        windows=", ".join(gone)))]
         else:
-            items = [("windows", "Window", "ok" if selected else "bad",
-                      "At least one game window is selected" if selected else "Select a game window (Dashboard)")]
+            items = [("windows", N_("Window"), "ok" if selected else "bad",
+                      N_("At least one game window is selected") if selected else N_("Select a game window (Dashboard)"))]
         if mode == MODE_JIGSAW:
             grid_ok = grid_ready(cfg)
             confirm_ok = bool(cfg.get("confirm_button_pos"))
             pages_ok = bool(cfg.get("inv_page_1_pos"))
             state = self.solver_cache_manager.state()
             items += [
-                ("grid", "Puzzle grid", "ok" if grid_ok else "bad",
-                 ("Found by itself in each window" if auto_grid(cfg) else "Grid is set")
-                 if grid_ok else "JIGSAW tab → Define Grid"),
-                ("pages", "Inventory pages", "ok" if pages_ok else "bad",
-                 "Inventory page 1 is set" if pages_ok else "POSITIONS tab → set the page tabs"),
-                ("confirm", "Confirm", "ok" if confirm_ok else "bad",
-                 "Confirm point is set" if confirm_ok else "JIGSAW tab → Set Confirm "
-                                                           "(or POSITIONS tab → Confirm)"),
+                ("grid", N_("Puzzle grid"), "ok" if grid_ok else "bad",
+                 (N_("Found by itself in each window") if auto_grid(cfg) else N_("Grid is set"))
+                 if grid_ok else N_("JIGSAW tab → Define Grid")),
+                ("pages", N_("Inventory pages"), "ok" if pages_ok else "bad",
+                 N_("Inventory page 1 is set") if pages_ok else N_("POSITIONS tab → set the page tabs")),
+                ("confirm", N_("Confirm"), "ok" if confirm_ok else "bad",
+                 N_("Confirm point is set") if confirm_ok else N_("JIGSAW tab → Set Confirm "
+                                                           "(or POSITIONS tab → Confirm)")),
                 ("solver", "Solver" + (f" {self.solver_cache_manager.progress()[0]}%"
                                        if state == "building" else ""),
                  {"ready": "ok", "building": "wait"}.get(state, "bad"),
@@ -5931,24 +6027,25 @@ class FishbotWindow(QMainWindow):
             empty = [i + 1 for i, r in enumerate(self.dashboard.window_rows)
                      if r.selectedWindow() and self.window_stats[i]["bait"] <= 0]
             items += [
-                ("pages", "Inventory pages", "ok" if pages_ok else "bad",
-                 "Inventory page 1 is set" if pages_ok else "POSITIONS tab → set the page tabs"),
-                ("bait", "Bait", "ok" if bait_ok and not empty else "bad",
-                 ("Bait keys selected" if not empty else
-                  f"W{', W'.join(map(str, empty))} counted 0 bait left — press Reset Bait after restocking")
-                 if bait_ok else "FISHING tab → pick at least one bait key"),
+                ("pages", N_("Inventory pages"), "ok" if pages_ok else "bad",
+                 N_("Inventory page 1 is set") if pages_ok else N_("POSITIONS tab → set the page tabs")),
+                ("bait", N_("Bait"), "ok" if bait_ok and not empty else "bad",
+                 (N_("Bait keys selected") if not empty else
+                  T("{windows} counted 0 bait left — press Reset Bait after restocking",
+                    windows="W" + ", W".join(map(str, empty))))
+                 if bait_ok else N_("FISHING tab → pick at least one bait key")),
             ]
             drops = cfg.get("auto_fish_handling") and any(
                 a == "drop" for a in (cfg.get("fish_actions") or {}).values())
             if drops:
                 confirm_ok = bool(cfg.get("confirm_button_pos"))
-                items.append(("confirm", "Confirm", "ok" if confirm_ok else "bad",
-                              "Confirm point is set" if confirm_ok else
-                              "Some fish are set to drop: POSITIONS tab → Confirm"))
+                items.append(("confirm", N_("Confirm"), "ok" if confirm_ok else "bad",
+                              N_("Confirm point is set") if confirm_ok else
+                              N_("Some fish are set to drop: POSITIONS tab → Confirm")))
             problem = self._armor_skip_problem()
             if cfg.get("quick_skip") and cfg.get("quick_skip_mode") == "armor":
-                items.append(("armor", "Spare armor", "bad" if problem else "ok",
-                              problem or "Spare armor position is set"))
+                items.append(("armor", N_("Spare armor"), "bad" if problem else "ok",
+                              problem or N_("Spare armor position is set")))
         return items
 
     def _armor_skip_problem(self) -> Optional[str]:
@@ -5960,10 +6057,10 @@ class FishbotWindow(QMainWindow):
         if not (cfg.get("quick_skip") and cfg.get("quick_skip_mode") == "armor"):
             return None
         if not cfg.get("armor_slot_pos"):
-            return "Armor quick skip is on but Spare Armor is not set: POSITIONS tab → Spare Armor"
+            return N_("Armor quick skip is on but Spare Armor is not set: POSITIONS tab → Spare Armor")
         if len(inventory_layout.tab_points(cfg)) >= 2 and not cfg.get("armor_slot_page"):
-            return ("The spare armor's inventory page is not known: set Spare Armor again while the game "
-                    "shows its page (POSITIONS tab)")
+            return (N_("The spare armor's inventory page is not known: set Spare Armor again while the game "
+                    "shows its page (POSITIONS tab)"))
         return None
 
     def _refresh_readiness(self) -> None:
@@ -5979,15 +6076,18 @@ class FishbotWindow(QMainWindow):
             missing = [label for _k, label, state, _t in items if state == "bad"]
             waiting = [label for _k, label, state, _t in items if state == "wait"]
             if missing:
-                self.dashboard.setStatus("Not ready yet",
-                                         "Missing: " + ", ".join(missing) + " — click a red item below.",
+                self.dashboard.setStatus(tr("Not ready yet"),
+                                         tr("Missing: {items} — click a red item below.",
+                                            items=", ".join(tr(m) for m in missing)),
                                          "warn")
             elif waiting:
-                self.dashboard.setStatus("Almost ready", "Waiting for: " + ", ".join(waiting), "paused")
+                self.dashboard.setStatus(tr("Almost ready"), tr("Waiting for: {items}", items=", ".join(tr(w) for w in waiting)),
+                                         "paused")
             else:
                 n = len(self.selected_window_names())
-                self.dashboard.setStatus("Ready to start",
-                                         f"{MODE_NAMES[self.mode]} in {n} window{'s' if n != 1 else ''}", "")
+                self.dashboard.setStatus(tr("Ready to start"),
+                                         tr("{mode} in 1 window", mode=MODE_NAMES[self.mode]) if n == 1 else
+                                         tr("{mode} in {n} windows", mode=MODE_NAMES[self.mode], n=n), "")
         self.setup_changed.emit()
 
     def _on_fix_requested(self, key: str) -> None:
@@ -6014,8 +6114,8 @@ class FishbotWindow(QMainWindow):
         if self._grid_overlay is not None and self._grid_overlay.isVisible():
             # It lies over the game window, always on top: the bot's clicks
             # would land on it (and drag the grid) instead of the game.
-            QMessageBox.information(self, "Grid overlay open",
-                                    "Finish the puzzle grid first: Enter keeps it, Esc cancels.")
+            QMessageBox.information(self, tr("Grid overlay open"),
+                                    tr("Finish the puzzle grid first: Enter keeps it, Esc cancels."))
             self._grid_overlay.raise_()
             self._grid_overlay.activateWindow()
             return
@@ -6039,11 +6139,13 @@ class FishbotWindow(QMainWindow):
     def _running_status(self, mode: str, paused: bool = False) -> None:
         """The dashboard status line while something runs."""
         n = len(self.jigsaw.bots) if mode == MODE_JIGSAW else len(self.bots)
-        where = f"in {n} window{'s' if n != 1 else ''}"
+        where = tr("in 1 window") if n == 1 else tr("in {n} windows", n=n)
         if paused:
-            self.dashboard.setStatus("Paused", f"{MODE_NAMES[mode]} {where} — press RESUME or F5", "paused")
+            self.dashboard.setStatus(tr("Paused"), tr("{mode_names} {where} — press RESUME or F5",
+                                                  mode_names=MODE_NAMES[mode], where=where), "paused")
         else:
-            self.dashboard.setStatus(f"{MODE_NAMES[mode]} is running", f"{where} — F5 pauses", "running")
+            self.dashboard.setStatus(tr("{mode_names} is running", mode_names=MODE_NAMES[mode]),
+                                     tr("{where} — F5 pauses", where=where), "running")
 
     def _on_activity_started(self, mode: str) -> None:
         """Jigsaw workers started: lock everything the run depends on."""
@@ -6066,6 +6168,66 @@ class FishbotWindow(QMainWindow):
         self.inventory.setDisabled(False)
         self.jigsaw_tab.setSetupEnabled(True)
         self._update_kpis()
+
+    def _player_took_mouse(self, why: str) -> None:
+        """humanize's hook, on a bot thread: the player moved the mouse (or
+        holds Shift / Alt) while the bots run. Every window pauses now, as
+        with F5; the screen follows on the main thread."""
+        paused_any = False
+        for bot in list(self.bots.values()):
+            if not bot.paused:
+                bot.paused = True
+                paused_any = True
+        for bot in list(self.jigsaw.bots.values()):
+            if not getattr(bot, "paused", False):
+                try:
+                    bot._on_f5_pressed(True)
+                except Exception:
+                    diag.exc()
+                paused_any = True
+        if paused_any:
+            diag.log("GUI", f"PAUSE (the player took the mouse: {why})")
+            self._sig_player_took_mouse.emit(why)
+
+    def _on_player_took_mouse_ui(self, why: str) -> None:
+        if self.bots:
+            for i, bot in self.bots.items():
+                self.dashboard.window_rows[i].setStatus("warn", tr("PAUSED"))
+            self._pause_chime(True)
+            self.dashboard.setPaused(True)
+            self.settings.setPaused(True)
+            self._running_status(MODE_FISHING, True)
+        self.add_status(tr("You moved the mouse: every window is paused. Press F5 (or Resume) to go on."))
+
+    _PROBLEM_ALERT_GAP = 5.0   # s: several windows stopping together give one alarm
+
+    def alert_problem(self, bot_id: int, text: str) -> None:
+        """A window stopped or paused itself because of a problem: an alarm
+        and a desktop notification (the player is often away from the PC,
+        and a stopped or paused client sat there unnoticed for hours)."""
+        diag.log("GUI", f"problem alert W{bot_id + 1}: {text}", tag=f"W{bot_id + 1}")
+        text = i18n.local(text)
+        if not self.config.get("problem_alert", True):
+            return
+        now = time.monotonic()
+        if now - getattr(self, "_last_problem_alert", -1e9) >= self._PROBLEM_ALERT_GAP:
+            self._last_problem_alert = now
+            threading.Thread(target=play_problem_beep, name="problem-alert", daemon=True).start()
+        try:
+            QApplication.alert(self, 0)       # taskbar entry flashes until the window is looked at
+        except Exception:
+            diag.exc("taskbar alert")
+        try:
+            if QSystemTrayIcon.isSystemTrayAvailable():
+                if getattr(self, "_tray", None) is None:
+                    self._tray = QSystemTrayIcon(self.windowIcon(), self)
+                    self._tray.setToolTip(tr("Fishbot"))
+                    self._tray.activated.connect(lambda *_: (self.showNormal(), self.raise_(),
+                                                             self.activateWindow()))
+                self._tray.show()
+                self._tray.showMessage(f"Fishbot — W{bot_id + 1}", text, QSystemTrayIcon.Warning, 15000)
+        except Exception:
+            diag.exc("tray notification")
 
     def _pause_chime(self, paused: bool) -> None:
         """The pause / resume chime (the game is usually in front, so this
@@ -6099,13 +6261,13 @@ class FishbotWindow(QMainWindow):
 
     def _on_define_grid_clicked(self) -> None:
         if self.jigsaw.is_running():
-            QMessageBox.warning(self, "Jigsaw running", "Stop the jigsaw solver before redefining the grid.")
+            QMessageBox.warning(self, tr("Jigsaw running"), tr("Stop the jigsaw solver before redefining the grid."))
             return
         self._define_jigsaw_grid()
 
     def _on_set_confirm_clicked(self) -> None:
         if self.jigsaw.is_running():
-            QMessageBox.warning(self, "Jigsaw running", "Stop the jigsaw solver before capturing coordinates.")
+            QMessageBox.warning(self, tr("Jigsaw running"), tr("Stop the jigsaw solver before capturing coordinates."))
             return
         self._begin_capture("confirm")
 
@@ -6120,11 +6282,11 @@ class FishbotWindow(QMainWindow):
     def _define_jigsaw_grid(self, sender_dialog=None) -> None:
         selected = self.selected_window_names()
         if not selected:
-            QMessageBox.warning(self, "No window selected", "Select a game window first.")
+            QMessageBox.warning(self, tr("No window selected"), tr("Select a game window first."))
             return
         all_windows = {n: w for n, w in WindowManager.get_all_windows()}
         if selected[0] not in all_windows:
-            QMessageBox.warning(self, "Window not found", "Refresh the window list first.")
+            QMessageBox.warning(self, tr("Window not found"), tr("Refresh the window list first."))
             return
         wm = WindowManager()
         wm.selected_window = all_windows[selected[0]]
@@ -6140,11 +6302,11 @@ class FishbotWindow(QMainWindow):
             left, top, w, h = wm.get_window_rect()
         except Exception as e:
             diag.exc()
-            QMessageBox.warning(self, "Window unavailable", str(e))
+            QMessageBox.warning(self, tr("Window unavailable"), str(e))
             return
         if w <= 0 or h <= 0:
-            QMessageBox.warning(self, "Window unavailable",
-                                "Could not read game window position.")
+            QMessageBox.warning(self, tr("Window unavailable"),
+                                tr("Could not read game window position."))
             return
         existing = self.config.get("jigsaw_grid_bounds")
         found = self._find_puzzle_grid(wm, w, h)
@@ -6205,7 +6367,7 @@ class FishbotWindow(QMainWindow):
             except Exception:
                 diag.exc()
         self.save_config()
-        self.add_status(f"Jigsaw grid set: {bounds}")
+        self.add_status(tr("Jigsaw grid set: {bounds}", bounds=bounds))
         self.jigsaw_tab.setGrid(bounds, auto_grid(self.config))
         self._refresh_readiness()
         if wm is not None:
@@ -6232,7 +6394,7 @@ class FishbotWindow(QMainWindow):
         diag.log("GUI", f"jigsaw grid check at {bounds}: {problem or ('ok' if frame is not None else 'no picture')}")
         if problem:
             show_help(parent if parent is not None and parent.isVisible() else self, "jigsaw_grid",
-                      title="Grid not found there", problem=problem)
+                      title=tr("Grid not found there"), problem=i18n.local(problem))
 
     @property
     def solver_cache_manager(self) -> "SolverCacheManager":
@@ -6262,7 +6424,7 @@ class FishbotWindow(QMainWindow):
         message = window_size_mismatch(sizes)
         diag.log("GUI", f"start check window sizes: {sizes} -> {'MISMATCH' if message else 'ok'}")
         if message:
-            QMessageBox.warning(parent or self, "Different window sizes", message)
+            QMessageBox.warning(parent or self, tr("Different window sizes"), i18n.local(message))
             return False
         if positions and sizes:
             name, size = sizes[0]
@@ -6270,8 +6432,8 @@ class FishbotWindow(QMainWindow):
             diag.log("GUI", f"start check position sizes for {size}: {stale or 'all match'}")
             if stale:
                 answer = QMessageBox.question(
-                    parent or self, "Window size changed",
-                    setup_checks.stale_positions_message(stale, size, name) + "\n\nStart anyway?",
+                    parent or self, tr("Window size changed"),
+                    i18n.local(setup_checks.stale_positions_message(stale, size, name)) + "\n\n" + tr("Start anyway?"),
                     QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
                 if answer != QMessageBox.Yes:
                     return False
@@ -6464,8 +6626,9 @@ class FishbotWindow(QMainWindow):
                 diag.exc()
             self._save_failed = True
             self.notice.show_notice(
-                "save", f"Settings could not be saved to {self.config_path} ({type(e).__name__}: {e}). "
-                "They are kept until the program closes. Is the folder read-only?", "error", "Try again")
+                "save", tr("Settings could not be saved to {config_path} ({name}: {e}). They are kept "
+                           "until the program closes. Is the folder read-only?",
+                           config_path=self.config_path, name=type(e).__name__, e=e), "error", tr("Try again"))
             if DEBUG_PRINTS:
                 print(f"Config save failed: {e}")
 
@@ -6474,15 +6637,15 @@ class FishbotWindow(QMainWindow):
         diag.log("GUI", f"profile save to {path}")
         try:
             self._write_json_atomic(path, self._snapshot_config())
-            QMessageBox.information(self, "Profile", f"Saved {os.path.basename(path)}")
+            QMessageBox.information(self, tr("Profile"), tr("Saved {basename}", basename=os.path.basename(path)))
         except Exception as e:
             diag.exc("profile save")
-            QMessageBox.warning(self, "Profile", f"Save failed: {e}")
+            QMessageBox.warning(self, tr("Profile"), tr("Save failed: {e}", e=e))
 
     def _load_profile_file(self, path: str) -> None:
         diag.log("GUI", f"profile load from {path} (bots running: {bool(self.bots)})")
         if self.bots or self.jigsaw.is_running():
-            QMessageBox.warning(self, "Profile", "Stop the bot before loading a profile.")
+            QMessageBox.warning(self, tr("Profile"), tr("Stop the bot before loading a profile."))
             return
         try:
             with open(path, "r", encoding="utf-8") as f:
@@ -6491,7 +6654,8 @@ class FishbotWindow(QMainWindow):
                 raise ValueError("not a profile file")
         except Exception as e:
             diag.exc("profile load")
-            QMessageBox.warning(self, "Profile", f"Could not load {os.path.basename(path)}:\n{e}")
+            QMessageBox.warning(self, tr("Profile"), tr("Could not load {basename}:\n{e}",
+                                                    basename=os.path.basename(path), e=e))
             return
         diag.block("GUI", f"profile {path} loaded ({len(saved)} keys):", diag.config_lines(saved))
         self.config = self._default_config()
@@ -6511,7 +6675,7 @@ class FishbotWindow(QMainWindow):
         self._apply_diag_settings()
         self.save_config()
         self._update_kpis()
-        QMessageBox.information(self, "Profile", f"Loaded {os.path.basename(path)}")
+        QMessageBox.information(self, tr("Profile"), tr("Loaded {basename}", basename=os.path.basename(path)))
 
     def _save_settings(self) -> None:
         # Triggered from settings tab on user changes
@@ -6619,7 +6783,7 @@ class FishbotWindow(QMainWindow):
                         self._render_row_stats(i)
                 elif not row.selectedWindow():
                     # List was rebuilt and this slot's window is gone
-                    row.setStatus("idle", "EMPTY")
+                    row.setStatus("idle", tr("EMPTY"))
                     self._render_row_stats(i)
         finally:
             self._restoring_rows = False
@@ -6635,8 +6799,9 @@ class FishbotWindow(QMainWindow):
             prev = self._remembered_windows[index] if not self._restoring_rows else ""
             row.combo.setCurrentIndex(max(0, row.combo.findData(prev)) if prev and prev != name else 0)
             row.combo.blockSignals(False)
-            self.notice.show_notice("dup", f"'{name}' is already used by W{other + 1}. Each game window "
-                                           "can run one bot only.", "warn")
+            self.notice.show_notice("dup", tr("'{name}' is already used by W{value}. Each game window "
+                                              "can run one bot only.",
+                                              name=name, value=other + 1), "warn")
             return
         if not self._restoring_rows:
             # Explicit choice by the user (including clearing the slot)
@@ -6690,10 +6855,9 @@ class FishbotWindow(QMainWindow):
         selected = [r.selectedWindow() for r in rows if r.selectedWindow()]
         if not selected:
             QMessageBox.warning(
-                self, "No window selected",
-                "Please select at least one game window on the Dashboard tab "
-                "before setting coordinates. The position is captured relative "
-                "to that window."
+                self, tr("No window selected"),
+                tr("Please select at least one game window on the Dashboard tab before setting "
+                   "coordinates. The position is captured relative to that window.")
             )
             return
         if self.bots or self.jigsaw.is_running():
@@ -6742,20 +6906,20 @@ class FishbotWindow(QMainWindow):
         self._capture_timer.start()
 
     # Pill key -> how the capture banner names the point to click
-    _CAPTURE_WHAT = {"drop": "the Drop / Sell button (or where items are dragged to drop them)",
-                     "confirm": "the Yes button of the open dialog",
-                     "armor": "the spare armor in the inventory (not the worn one)"}
+    _CAPTURE_WHAT = {"drop": N_("the Drop / Sell button (or where items are dragged to drop them)"),
+                     "confirm": N_("the Yes button of the open dialog"),
+                     "armor": N_("the spare armor in the inventory (not the worn one)")}
 
     def _set_capturing_ui(self, key: Optional[str]) -> None:
         """Shows (or ends) a capture everywhere: pills, banner, wizard."""
         text = ""
         if key:
-            what = (f"tab {key[4:]} of the inventory" if key.startswith("page")
-                    else self._CAPTURE_WHAT.get(key, "the point"))
-            text = (f"Now click {what} in the game window '{self._capture_window_name}'. "
-                    f"Esc or a right click cancels.")
+            what = (tr("tab {n} of the inventory", n=key[4:]) if key.startswith("page")
+                    else tr(self._CAPTURE_WHAT.get(key, N_("the point"))))
+            text = tr("Now click {what} in the game window '{window}'. Esc or a right click cancels.",
+                      what=what, window=self._capture_window_name)
             if len(self.selected_window_names()) > 1:
-                text += " The other selected clients stay minimized until you click or cancel."
+                text += " " + tr("The other selected clients stay minimized until you click or cancel.")
         self.inventory.setCapturing(key, text)
         self.setup_changed.emit()
 
@@ -6777,8 +6941,9 @@ class FishbotWindow(QMainWindow):
         if self._capture.is_active():
             diag.log("GUI", "coordinate capture timed out")
             self._cancel_capture()
-            self.notice.show_notice("capture", "The position capture was cancelled: no click in the game "
-                                               "within a minute. Click the position again to retry.", "warn")
+            self.notice.show_notice("capture", tr("The position capture was cancelled: no click in the "
+                                                  "game within a minute. Click the position again to "
+                                                  "retry."), "warn")
 
     def _restore_capture_minimized(self) -> None:
         """Brings back the clients minimized for a coordinate capture."""
@@ -6817,9 +6982,10 @@ class FishbotWindow(QMainWindow):
                             f"{'  OUTSIDE THE WINDOW' if not (0 <= rel[0] < w and 0 <= rel[1] < h) else ''}")
             if not (0 <= rel[0] < w and 0 <= rel[1] < h):
                 QMessageBox.warning(
-                    self, "Click outside the game window",
-                    f"That click was outside the game window '{self._capture_window_name}', so the "
-                    f"coordinate was not changed. Click the point inside the game window.")
+                    self, tr("Click outside the game window"),
+                    tr("That click was outside the game window '{capture_window_name}', so the "
+                       "coordinate was not changed. Click the point inside the game window.",
+                       capture_window_name=self._capture_window_name))
                 return
             if self.config.get(cfg_key) != rel and cfg_key in ("drop_button_pos", "confirm_button_pos"):
                 dialog_watch.forget()   # the learned dialog look belongs to the old point
@@ -6831,7 +6997,7 @@ class FishbotWindow(QMainWindow):
                 problem = setup_checks.armor_problem(self.config, rel, w, h)
                 diag.log("GUI", f"spare armor position check: {problem or 'inside the inventory grid'}")
                 if problem:
-                    QMessageBox.warning(self, "Not a spare armor in the inventory?", problem)
+                    QMessageBox.warning(self, tr("Not a spare armor in the inventory?"), i18n.local(problem))
                 self._remember_armor_page(wm)
             self.save_config()
             if mode.startswith("page"):
@@ -6862,9 +7028,10 @@ class FishbotWindow(QMainWindow):
         if other is not None:
             diag.log("GUI", f"page tab check: page {page} set where page {other} is")
             QMessageBox.warning(
-                self, "Same tab twice",
-                f"Page {page} is set where Page {other} already is. Each page needs its own tab: click "
-                f"Page {page} again and then tab {page} of the inventory in the game.")
+                self, tr("Same tab twice"),
+                tr("Page {page} is set where Page {other} already is. Each page needs its own tab: "
+                   "click Page {page} again and then tab {page} of the inventory in the game.",
+                   page=page, other=other))
             return
         QTimer.singleShot(self._TAB_CHECK_DELAY_MS, lambda: self._check_tab_after_click(page, wm))
 
@@ -6884,20 +7051,22 @@ class FishbotWindow(QMainWindow):
                         f"strip: {strip or 'ok / not judged'}")
         if state == "other":
             QMessageBox.warning(
-                self, "Another tab is open",
-                f"You set Page {page}, but the game shows tab {active} as the open one. The click probably "
-                f"landed on the wrong tab or between two. Click Page {page} again and then the middle of tab "
-                f"{page} of the inventory.")
+                self, tr("Another tab is open"),
+                tr("You set Page {page}, but the game shows tab {active} as the open one. The click "
+                   "probably landed on the wrong tab or between two. Click Page {page} again and then "
+                   "the middle of tab {page} of the inventory.",
+                   page=page, active=active))
         elif state == "unreadable" and not getattr(self, "_tabs_unreadable_warned", False):
             self._tabs_unreadable_warned = True
             QMessageBox.information(
-                self, "Open tab not recognized",
-                "The bot cannot tell which inventory tab is open on this client. Fishing still works: after "
-                "a tab click it waits a fixed time instead of checking. But Armor quick skip then only works "
-                "while the bot fills the armor's own page, and the bot cannot tell if a tab click was missed."
-                "\n\nIf the tabs were not set on the inventory's tabs, set them again.")
+                self, tr("Open tab not recognized"),
+                tr("The bot cannot tell which inventory tab is open on this client. Fishing still "
+                   "works: after a tab click it waits a fixed time instead of checking. But Armor quick "
+                   "skip then only works while the bot fills the armor's own page, and the bot cannot "
+                   "tell if a tab click was missed.\n\nIf the tabs were not set on the inventory's tabs, "
+                   "set them again."))
         elif strip:
-            QMessageBox.information(self, "Inventory not found below the tabs", strip)
+            QMessageBox.information(self, tr("Inventory not found below the tabs"), i18n.local(strip))
 
     def _remember_armor_page(self, wm: WindowManager) -> None:
         """The spare armor lies on the page the game shows while its position
@@ -6913,11 +7082,11 @@ class FishbotWindow(QMainWindow):
         diag.log("GUI", f"spare armor page: {page} ({detail})")
         if page is None and len(inventory_layout.tab_points(self.config)) >= 2:
             QMessageBox.information(
-                self, "Spare armor page not recognized",
-                "The bot could not tell which inventory page the spare armor is on, so Armor quick "
-                "skip will wait for the animation instead whenever the bot fills a page without the "
-                "armor.\n\nSet the page tabs (Page 1, 2, 3 ...) first, then capture Spare Armor "
-                "again while the game shows the armor's page.")
+                self, tr("Spare armor page not recognized"),
+                tr("The bot could not tell which inventory page the spare armor is on, so Armor quick "
+                   "skip will wait for the animation instead whenever the bot fills a page without the "
+                   "armor.\n\nSet the page tabs (Page 1, 2, 3 ...) first, then capture Spare Armor again "
+                   "while the game shows the armor's page."))
 
     def _on_capture_failed(self, msg: str) -> None:
         diag.log("GUI", f"coordinate capture failed: {msg}")
@@ -6925,7 +7094,7 @@ class FishbotWindow(QMainWindow):
         self._capture_pill = None
         self._set_capturing_ui(None)
         self._restore_capture_minimized()
-        QMessageBox.warning(self, "Capture failed", msg)
+        QMessageBox.warning(self, tr("Capture failed"), i18n.local(msg))
 
     # ---------------- Modals ----------------
     def open_fish_modal(self) -> None:
@@ -6976,9 +7145,10 @@ class FishbotWindow(QMainWindow):
             return
         cap = len(self.settings.selectedBaitKeys()) * self.config.get("bait_quantity", 200)
         answer = QMessageBox.question(
-            self, "Reset bait",
-            f"Set the bait of every selected window back to full ({cap:,})?\n\n"
-            "Do this after restocking bait in the game.",
+            self, tr("Reset bait"),
+            tr("Set the bait of every selected window back to full ({cap:,})?\n\nDo this after restocking "
+               "bait in the game.",
+               cap=cap),
             QMessageBox.Yes | QMessageBox.No, QMessageBox.Yes)
         if answer == QMessageBox.Yes:
             self.reset_bait()
@@ -7028,17 +7198,17 @@ class FishbotWindow(QMainWindow):
 
     def _show_bait_notice(self) -> None:
         self.notice.show_notice(
-            "bait", "Bait left was not refilled. Press Reset Bait after you restock in the game.",
+            "bait", tr("Bait left was not refilled. Press Reset Bait after you restock in the game."),
             kind="info")
 
     def _copy_btc(self) -> None:
-        QApplication.clipboard().setText(self.BTC_ADDRESS)
+        QApplication.clipboard().setText(i18n.local(self.BTC_ADDRESS))
         # The copy changes nothing else on screen: confirm it on the button
         btn = self._copy_btn
         btn.setIcon(make_icon("check", 11, C["green"]))
-        btn.setToolTip("Copied")
+        btn.setToolTip(tr("Copied"))
         QTimer.singleShot(1200, lambda: (btn.setIcon(make_icon("copy", 11, C["text_mute"])),
-                                         btn.setToolTip("Copy BTC address")))
+                                         btn.setToolTip(tr("Copy BTC address"))))
 
     # ---------------- Bot lifecycle ----------------
     def _report_gone_windows(self, selected: List[Tuple[int, str]], all_windows: dict) -> bool:
@@ -7051,37 +7221,36 @@ class FishbotWindow(QMainWindow):
         rows = self.dashboard.window_rows
         for i, n in gone:
             self._gone_windows.add(n)
-            rows[i].setStatus("error", "NOT OPEN")
-            rows[i].setMessage("Window not open — start the game client or clear this slot", lock=False,
+            rows[i].setStatus("error", tr("NOT OPEN"))
+            rows[i].setMessage(tr("Window not open — start the game client or clear this slot"), lock=False,
                                kind="error", topic="windows")
         self._refresh_readiness()
         QMessageBox.warning(
-            self, "Window not found",
-            "These game windows are not open any more:\n\n"
+            self, tr("Window not found"),
+            tr("These game windows are not open any more:") + "\n\n"
             + "\n".join(f"W{i + 1}: {n}" for i, n in gone)
-            + "\n\nStart the client(s) and press Refresh, or clear the slot(s).")
+            + "\n\n" + tr("Start the client(s) and press Refresh, or clear the slot(s)."))
         return True
 
     def start_all_bots(self) -> None:
         diag.log("GUI", "START pressed")
         if self.jigsaw.is_running():
-            QMessageBox.warning(self, "Jigsaw running", "Stop the jigsaw solver before starting fishing.")
+            QMessageBox.warning(self, tr("Jigsaw running"), tr("Stop the jigsaw solver before starting fishing."))
             return
         if FishingBot is None:
-            QMessageBox.critical(self, "Missing module",
-                                 "fishing_bot.py failed to import. "
-                                 "Check that all dependencies are installed.")
+            QMessageBox.critical(self, tr("Missing module"),
+                                 tr("fishing_bot.py failed to import. Check that all dependencies are installed."))
             return
         rows = self.dashboard.window_rows
         selected = [(i, r.selectedWindow()) for i, r in enumerate(rows) if r.selectedWindow()]
         if not selected:
-            QMessageBox.warning(self, "No window selected",
-                                "Please select at least one game window on the Dashboard tab before starting.")
+            QMessageBox.warning(self, tr("No window selected"),
+                                tr("Please select at least one game window on the Dashboard tab before starting."))
             return
         if len({n for _, n in selected}) != len(selected):
-            QMessageBox.warning(self, "Same window twice",
-                                "One game window is selected in two slots. Each window can run one bot "
-                                "only: clear one of the two slots.")
+            QMessageBox.warning(self, tr("Same window twice"),
+                                tr("One game window is selected in two slots. Each window can run one "
+                                   "bot only: clear one of the two slots."))
             return
         # Every selected window must be open now: the list shows what was
         # open at the last Refresh, and a client closed since then would be
@@ -7091,38 +7260,40 @@ class FishbotWindow(QMainWindow):
             return
         bait_keys = self.settings.selectedBaitKeys()
         if not bait_keys:
-            QMessageBox.warning(self, "No bait keys", "Select at least one bait key on the FISHING tab.")
+            QMessageBox.warning(self, tr("No bait keys"), tr("Select at least one bait key on the FISHING tab."))
             return
         # Validate inventory coords. Only page 1 is needed: clients with fewer
         # pages leave the rest empty (the bot stops at the first unset page),
         # rather than setting made-up positions the bot would then click.
         if not self.config.get("inv_page_1_pos"):
-            show_help(self, "inventory_tabs", title="Inventory pages not set",
-                      problem="The bot needs to know where your inventory is. Set at least Page 1 on the "
-                              "Positions tab (click Page 1, then tab I of your inventory in the game). Set "
-                              "further pages only if your client has them.")
+            show_help(self, "inventory_tabs", title=tr("Inventory pages not set"),
+                      problem=tr("The bot needs to know where your inventory is. Set at least Page 1 on "
+                                 "the Positions tab (click Page 1, then tab I of your inventory in the "
+                                 "game). Set further pages only if your client has them."))
             return
         gap = next((p for p in range(2, 9) if not self.config.get(f"inv_page_{p}_pos")
                     and any(self.config.get(f"inv_page_{q}_pos") for q in range(p + 1, 9))), None)
         if gap is not None:
-            show_help(self, "inventory_tabs", title="Inventory pages not set",
-                      problem=f"Page {gap} is not set but a later page is. The bot uses the pages in order "
-                              f"and stops at the first one that is not set: set Page {gap}, or clear the "
-                              f"pages after it.")
+            show_help(self, "inventory_tabs", title=tr("Inventory pages not set"),
+                      problem=tr("Page {gap} is not set but a later page is. The bot uses the pages in "
+                                 "order and stops at the first one that is not set: set Page {gap}, or "
+                                 "clear the pages after it.",
+                                 gap=gap))
             return
         for i, _ in selected:
             if self.window_stats[i]["bait"] <= 0:
-                QMessageBox.warning(self, "Out of bait",
-                                    f"W{i + 1} has 0 bait. Click 'Reset Bait' first.")
+                QMessageBox.warning(self, tr("Out of bait"),
+                                    tr("W{value} has 0 bait. Click 'Reset Bait' first.", value=i + 1))
                 return
         # Confirm + auto-fish drop validation
         if self.config.get("auto_fish_handling", False):
             if any(a == "drop" for a in self.config.get("fish_actions", {}).values()):
                 if not self.config.get("confirm_button_pos"):
-                    show_help(self, "drop_confirm", title="Confirm coordinate not set",
-                              problem="Some fish are set to drop, and a drop needs the Confirm coordinate "
-                                      "(the Yes button of the game's drop dialog). Set it on the Positions "
-                                      "tab under Action Points, or set those fish to keep or open.")
+                    show_help(self, "drop_confirm", title=tr("Confirm coordinate not set"),
+                              problem=tr("Some fish are set to drop, and a drop needs the Confirm "
+                                         "coordinate (the Yes button of the game's drop dialog). Set it "
+                                         "on the Positions tab under Action Points, or set those fish "
+                                         "to keep or open."))
                     return
         if not self.windows_have_same_size(
                 [name for _, name in selected], all_windows,
@@ -7130,10 +7301,10 @@ class FishbotWindow(QMainWindow):
             return
         armor_problem = self._armor_skip_problem()
         if armor_problem and QMessageBox.question(
-                self, "Armor quick skip will not work",
-                armor_problem + ".\n\nThe bot would wait for the fishing animation instead of skipping it. "
-                "Start anyway?", QMessageBox.Yes | QMessageBox.No, QMessageBox.No) != QMessageBox.Yes:
-            show_help(self, "armor_slot", title="Spare armor", modal=False)
+                self, tr("Armor quick skip will not work"),
+                tr(armor_problem) + ".\n\n" + tr("The bot would wait for the fishing animation instead of skipping "
+                                                   "it. Start anyway?"), QMessageBox.Yes | QMessageBox.No, QMessageBox.No) != QMessageBox.Yes:
+            show_help(self, "armor_slot", title=tr("Spare armor"), modal=False)
             return
 
         # Every fish/item gets an action the bot knows: unset or broken ones
@@ -7149,9 +7320,9 @@ class FishbotWindow(QMainWindow):
         self._join_threads(self._stopping_threads + self.jigsaw.threads(), budget=1.0)
         self._stopping_threads = [t for t in self._stopping_threads if t.is_alive()]
         if self._stopping_threads or any(t.is_alive() for t in self.jigsaw.threads()):
-            QMessageBox.information(self, "Still stopping",
-                                    "The previous run is still finishing its last action. "
-                                    "Try again in a moment.")
+            QMessageBox.information(self, tr("Still stopping"),
+                                    tr("The previous run is still finishing its last action. Try again "
+                                       "in a moment."))
             return
 
         self._sound_alert_played = False
@@ -7203,7 +7374,7 @@ class FishbotWindow(QMainWindow):
             self.window_stats[i]["games"] = 0
             self.window_stats[i]["bait"] = current_bait
             self._create_fish_debug_windows(i, bot)
-            rows[i].setStatus("active", "RUNNING")
+            rows[i].setStatus("active", tr("RUNNING"))
             rows[i].setMessage("", lock=False)
             rows[i].setComboEnabled(False)
             t = threading.Thread(target=bot.start, daemon=True, name=f"FishingBot-W{i + 1}")
@@ -7273,13 +7444,15 @@ class FishbotWindow(QMainWindow):
             print(f"toggle_pause_all: new_paused={new_paused}")
         
         diag.log("GUI", f"{'PAUSE' if new_paused else 'RESUME'} (F5 / button) for {len(self.bots)} bots")
+        if not new_paused:
+            humanize.forget_cursor()   # where the player left the cursor is fine
         # Apply pause state to all bots
         for bot in self.bots.values():
             bot.paused = new_paused
         
         # Update UI - use direct calls since we're already on main thread via QTimer.singleShot
         for i, bot in self.bots.items():
-            kind, txt = ("warn", "PAUSED") if new_paused else ("active", "RUNNING")
+            kind, txt = ("warn", N_("PAUSED")) if new_paused else ("active", N_("RUNNING"))
             self.dashboard.window_rows[i].setStatus(kind, txt)
         
         self._pause_chime(new_paused)
@@ -7307,13 +7480,13 @@ class FishbotWindow(QMainWindow):
             try:
                 idx = int(msg[2:msg.index("]")]) - 1
                 if 0 <= idx < len(self.dashboard.window_rows) and idx in self.bots:
-                    self.dashboard.window_rows[idx].setMessage(msg.split("] ", 1)[1])
+                    self.dashboard.window_rows[idx].setMessage(i18n.local(i18n.untagged(msg)))
             except ValueError:
                 pass
         if self.status_log_window is None:
             return
         try:
-            self.status_log_window.add_message(msg)
+            self.status_log_window.add_message(i18n.local(msg))
         except Exception:
             diag.exc()
             pass
@@ -7369,8 +7542,8 @@ class FishbotWindow(QMainWindow):
                 if other is not bot and getattr(other, "running", False):
                     try:
                         other._stop_bot(other.STOP_CURSOR_ITEM,
-                                        f"[W{other.bot_id + 1}] Stopped: W{bot_id + 1} may have left an item "
-                                        f"on the cursor. Put it back by hand, then start again.")
+                                        other._w(T("Stopped: W{w} may have left an item on the cursor. Put it "
+                                                   "back by hand, then start again.", w=bot_id + 1)))
                     except Exception:
                         diag.exc()
 
@@ -7380,17 +7553,19 @@ class FishbotWindow(QMainWindow):
             self._stopping_threads.append(thread)
         self._destroy_fish_debug_windows(bot_id)
         self.save_config()  # remember the bait that is left
-        why = getattr(bot, "stop_message", None) or self.STOP_REASON_TEXT.get(reason, str(reason or "Stopped"))
+        why = getattr(bot, "stop_message", None) or self.STOP_REASON_TEXT.get(reason, str(reason or N_("Stopped")))
         diag.log("GUI", f"W{bot_id + 1} stopped: reason={reason} shown as {why!r}", tag=f"W{bot_id + 1}")
+        if reason not in (None, "manual", "bait_depleted"):
+            self.alert_problem(bot_id, why)
         topic = help_visuals.STOP_REASON_TOPIC.get(reason)
         if topic and reason not in self._help_shown_reasons:
             # The row shows one line only: show the whole reason, what to do
             # and a picture, once per reason and session (not one per window).
             self._help_shown_reasons.add(reason)
-            show_help(self, topic, problem=why, title=self.STOP_REASON_TEXT.get(reason, "Stopped"), modal=False)
+            show_help(self, topic, problem=i18n.local(why), title=i18n.local(self.STOP_REASON_TEXT.get(reason, N_("Stopped"))), modal=False)
         if bot_id < len(self.dashboard.window_rows):
             row = self.dashboard.window_rows[bot_id]
-            row.setStatus("error", "STOPPED")
+            row.setStatus("error", tr("STOPPED"))
             row.setMessage(why, lock=True,
                            kind="" if reason in (None, "manual", "bait_depleted") else "error",
                            topic=topic or "")
@@ -7488,8 +7663,8 @@ class FishbotWindow(QMainWindow):
         # Close sits next to Minimize on a frameless bar: a running session
         # is not ended by a slip of the mouse.
         if (self.bots or self.jigsaw.is_running()) and QMessageBox.question(
-                self, "Quit while running?",
-                "A bot is still running. Stop it and quit?\n\n(Minimize keeps it running.)",
+                self, tr("Quit while running?"),
+                tr("A bot is still running. Stop it and quit?\n\n(Minimize keeps it running.)"),
                 QMessageBox.Yes | QMessageBox.No, QMessageBox.No) != QMessageBox.Yes:
             diag.log("GUI", "close cancelled: a bot is running")
             ev.ignore()
@@ -7581,7 +7756,7 @@ class FishbotWindow(QMainWindow):
             folder = diag.start_session(self._diag_header(selected, all_windows), cfg, self.config_path,
                                         reason=f"{kind} start")
             if folder:
-                self.settings.setDiagLast(f"Recording this run: {folder}")
+                self.settings.setDiagLast(tr("Recording this run: {folder}", folder=folder))
                 self._apply_diag_settings()
                 if self.config.get("diagnostics_record_screens", False):
                     self._start_screen_recording(folder, selected, all_windows)
@@ -7610,37 +7785,42 @@ class FishbotWindow(QMainWindow):
         if not diag.session_active():
             return
         diag.end_session(reason, wait_threads=wait_threads, on_done=self._sig_diag_done.emit)
-        self.settings.setDiagLast("Packing the diagnostic log…")
+        self.settings.setDiagLast(tr("Packing the diagnostic log…"))
 
     def _on_diag_session_packed(self, zip_path, error) -> None:
         if zip_path:
-            text = f"Last diagnostic log: {zip_path}"
+            text = tr("Last diagnostic log: {path}", path=zip_path)
             self.settings.setDiagLast(text)
             if self.isVisible():
-                box = QMessageBox(QMessageBox.Information, "Diagnostic log saved",
-                                  f"The diagnostic log of this run was saved as:\n\n{zip_path}\n\n"
-                                  f"Send this file to support.", QMessageBox.Ok, self)
-                open_btn = box.addButton("Open log folder", QMessageBox.ActionRole)
+                box = QMessageBox(QMessageBox.Information, tr("Diagnostic log saved"),
+                                  tr("The diagnostic log of this run was saved as:\n\n{zip_path}\n\nSend "
+                                     "this file to support.",
+                                     zip_path=zip_path), QMessageBox.Ok, self)
+                open_btn = box.addButton(tr("Open log folder"), QMessageBox.ActionRole)
                 open_btn.clicked.connect(self.open_log_folder)
                 box.setModal(False)
                 box.show()
         else:
             folder, _ = diag.location()
-            self.settings.setDiagLast(f"Could not pack the diagnostic log ({error}); "
-                                      f"the unpacked folder is in {folder}")
+            self.settings.setDiagLast(tr("Could not pack the diagnostic log ({error}); the unpacked "
+                                         "folder is in {folder}",
+                                         error=error, folder=folder))
 
     def _on_diag_recovered(self, zips) -> None:
         if zips:
-            self.settings.setDiagLast(f"Packed {len(zips)} log(s) of a run that did not end normally: "
-                                      f"{zips[-1]}")
+            self.settings.setDiagLast(tr("Packed {n_zips} log(s) of a run that did not end normally: "
+                                         "{zips}",
+                                         n_zips=len(zips), zips=zips[-1]))
 
     def open_log_folder(self) -> None:
         latest = diag.last_zip_path() or diag.latest_zip()
         folder = os.path.dirname(latest) if latest else diag.location()[0]
         diag.log("GUI", f"open log folder {folder} (select {latest})")
         if not os.path.isdir(folder):
-            QMessageBox.information(self, "Diagnostic log",
-                                    f"No diagnostic log has been written yet.\nLogs will be saved in:\n{folder}")
+            QMessageBox.information(self, tr("Diagnostic log"),
+                                    tr("No diagnostic log has been written yet.\nLogs will be saved "
+                                       "in:\n{folder}",
+                                       folder=folder))
             return
         import subprocess
         try:
@@ -7788,6 +7968,8 @@ def dark_palette(pal: QPalette) -> QPalette:
 
 
 def main() -> int:
+    # Before any widget is built: every text is translated when it is made.
+    i18n.set_language(str(_saved_setting("language", "auto")))
     app = _apply_ui_scale(QApplication(sys.argv))
     set_accent(_saved_setting("accent_color", DEFAULT_ACCENT))
     app.setPalette(dark_palette(app.palette()))

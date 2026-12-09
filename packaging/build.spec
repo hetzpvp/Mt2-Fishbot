@@ -59,6 +59,7 @@ a = Analysis(
     binaries=[],
     datas=[
         (os.path.join(PROJECT_ROOT, 'assets'), 'assets'),
+        (os.path.join(PROJECT_ROOT, 'src', 'locales'), 'locales'),   # translations (src/i18n.py)
     ],
     hiddenimports=[
         # Only explicitly list what's actually imported
@@ -115,7 +116,7 @@ exe = EXE(
     a.zipfiles,
     a.datas,
     [],
-    name='Fishing Puzzle Player v2.0.8',
+    name='Fishing Puzzle Player v2.1.0',
     debug=False,
     bootloader_ignore_signals=False,
     strip=False,  # strip is Linux-only, doesn't work on Windows

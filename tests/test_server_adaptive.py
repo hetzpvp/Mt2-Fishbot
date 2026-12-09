@@ -209,10 +209,12 @@ class JigsawAdaptiveTests(unittest.TestCase):
         self.assertEqual(bot._landing_correction, {})
         self.assertEqual(saved, [("jigsaw_landing_correction", {})])
 
-    def test_a_new_run_forgets_the_proven_grips(self):
+    def test_each_window_proves_its_own_grip(self):
+        # Real-client rig 2026-12-07: a grip proven by one window (shared
+        # before) kept a window on a server with the other grip from trying
+        # it; its Z was discarded. The correction itself stays shared.
         self.bot._grip_proven.add((3, 2))
-        self.assertIn((3, 2), self._bot()._grip_proven)       # shared by the windows
-        JigsawBot.reset_learned_settings()
+        self.assertIn((3, 2), self.bot._grip_proven)
         self.assertNotIn((3, 2), self._bot()._grip_proven)
 
     def _l_at_col0(self):

@@ -61,6 +61,11 @@ awkward clients and connections the bot has to cope with:
                     "nowhere" (a client whose copy cannot be seen there)
 - ``lost_confirm_clicks``  this many clicks on YES are lost: the dialog stays
                     up with the item in it (the game missed the click)
+- ``casts_stop_after``  after this many casts no cast works any more (the chat
+                    box or the game menu left open, the rod out of hand):
+                    ``stats["casts_unanswered"]``. With ``stop_moves_world``
+                    the character was moved away from the water: the world
+                    behind the windows changes at the first such cast
 - ``answer_delay``  a right-click on an item is answered this long after it
                     (the server): the item opens / goes on the rod only then
 
@@ -316,8 +321,15 @@ class FishingGame:
                  slow_mount_chance=0.0, slow_mount_time=0.3, mount_key="g", direct_yes_no=False,
                  dialog_steps=None, shift_confirm_world=False, drop_completes=False,
                  catch_names=None, min_key_hold=0.0, invite_on_pickup=0, invite_at_ground=0,
-                 invite_ttl=2.0):
+                 invite_ttl=2.0, casts_stop_after=None, stop_moves_world=False):
         self.W, self.H = size
+        # After this many casts no cast works any more (the chat box left
+        # open, the rod out of hand, ...). With ``stop_moves_world`` the
+        # character was moved away from the water: the world around it is
+        # another one from then on.
+        self.casts_stop_after = casts_stop_after
+        self.stop_moves_world = stop_moves_world
+        self.world_moved = False
         # A key let go sooner than this is lost (a slow client: one long
         # frame sees it down and up again, like the game's key-state reads)
         self.min_key_hold = min_key_hold
@@ -436,7 +448,7 @@ class FishingGame:
                           lost_confirm_clicks=0, tuna_dialogs=0, tuna_stray_clicks=0,
                           tuna_keys_ignored=0, tuna_closed=0, tuna_cancelled_casts=0, mounts=0,
                           dismounts=0, mount_keys_lost=0, casts_mounted=0, quick_skips=0,
-                          clicks_lost=0, empty_catches=0, keys_lost=0)
+                          clicks_lost=0, empty_catches=0, keys_lost=0, casts_unanswered=0)
 
         # inventory
         self.inventory_enabled = inventory
@@ -825,6 +837,14 @@ class FishingGame:
                 return
             if self.state != "idle" or now < self.ready_at or self.dialog or self.carrying:
                 self.stats["casts_ignored"] += 1
+                return
+            if self.casts_stop_after is not None and self.stats["casts"] >= self.casts_stop_after:
+                self.stats["casts_unanswered"] += 1
+                if self.stop_moves_world and not self.world_moved:
+                    self.world_moved = True
+                    rng = np.random.default_rng(12345)
+                    base = rng.integers(90, 200, size=(self.H, self.W, 3), dtype=np.uint8)
+                    self.background = cv2.GaussianBlur(base, (31, 31), 0)
                 return
             if not self.bait_ready:
                 self.stats["casts_without_bait"] += 1

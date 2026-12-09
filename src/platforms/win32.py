@@ -546,3 +546,133 @@ def render_window_area(hwnd, x: int, y: int, width: int, height: int) -> Optiona
 import diag  # noqa: E402
 
 diag.trace_module(sys.modules[__name__], ("list_windows", "force_foreground", "restore"))
+
+
+# ------------------------------------------------------------------ input reach
+#
+# OPTIONAL functions (see platforms/__init__.py): the bots call them through
+# getattr, and other platforms simply don't have them.
+
+_PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+_TOKEN_QUERY = 0x0008
+_TOKEN_INTEGRITY_LEVEL = 25
+_ERROR_ACCESS_DENIED = 5
+_HIGH_INTEGRITY = 0x3000
+_GA_ROOT = 2
+_VK_SHIFT, _VK_MENU = 0x10, 0x12
+
+try:
+    _advapi32 = ctypes.WinDLL("advapi32", use_last_error=True) if _user32 is not None else None
+except (AttributeError, OSError):
+    _advapi32 = None
+
+if _user32 is not None:
+    _kernel32.OpenProcess.restype = wintypes.HANDLE
+    _kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+    _kernel32.GetCurrentProcess.restype = wintypes.HANDLE
+    _kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+    _user32.WindowFromPoint.restype = wintypes.HWND
+    _user32.WindowFromPoint.argtypes = [wintypes.POINT]
+    _user32.GetAncestor.restype = wintypes.HWND
+    _user32.GetAncestor.argtypes = [wintypes.HWND, wintypes.UINT]
+    _user32.GetAsyncKeyState.restype = ctypes.c_short
+    _user32.GetAsyncKeyState.argtypes = [ctypes.c_int]
+    _user32.GetWindowTextW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
+if _advapi32 is not None:
+    _advapi32.OpenProcessToken.argtypes = [wintypes.HANDLE, wintypes.DWORD, ctypes.POINTER(wintypes.HANDLE)]
+    _advapi32.GetTokenInformation.argtypes = [wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p,
+                                              wintypes.DWORD, ctypes.POINTER(wintypes.DWORD)]
+    _advapi32.GetSidSubAuthorityCount.restype = ctypes.POINTER(ctypes.c_ubyte)
+    _advapi32.GetSidSubAuthorityCount.argtypes = [ctypes.c_void_p]
+    _advapi32.GetSidSubAuthority.restype = ctypes.POINTER(wintypes.DWORD)
+    _advapi32.GetSidSubAuthority.argtypes = [ctypes.c_void_p, wintypes.DWORD]
+
+
+def _token_integrity(process) -> Optional[int]:
+    """Integrity level RID of a process handle's token (0x2000 medium,
+    0x3000 high = run as administrator). PermissionError when the token
+    cannot be opened (a process running at a higher level than ours)."""
+    token = wintypes.HANDLE()
+    if not _advapi32.OpenProcessToken(process, _TOKEN_QUERY, ctypes.byref(token)):
+        if ctypes.get_last_error() == _ERROR_ACCESS_DENIED:
+            raise PermissionError("token access denied")
+        return None
+    try:
+        needed = wintypes.DWORD()
+        _advapi32.GetTokenInformation(token, _TOKEN_INTEGRITY_LEVEL, None, 0, ctypes.byref(needed))
+        if not needed.value:
+            return None
+        buf = ctypes.create_string_buffer(needed.value)
+        if not _advapi32.GetTokenInformation(token, _TOKEN_INTEGRITY_LEVEL, buf, needed, ctypes.byref(needed)):
+            return None
+        sid = ctypes.cast(buf, ctypes.POINTER(ctypes.c_void_p))[0]   # TOKEN_MANDATORY_LABEL.Label.Sid
+        count = _advapi32.GetSidSubAuthorityCount(sid)[0]
+        return int(_advapi32.GetSidSubAuthority(sid, count - 1)[0])
+    finally:
+        _kernel32.CloseHandle(token)
+
+
+def input_blocked(hwnd) -> Optional[bool]:
+    """Whether Windows drops our keys and clicks to ``hwnd`` (UIPI): the
+    window's process runs at a higher integrity level than ours, i.e. the
+    game (or the launcher that started it) runs as administrator and the
+    bot does not. Windows then drops every injected key and click without
+    an error, while the focus and the pictures still work. None: unknown."""
+    if _user32 is None or _advapi32 is None or not hwnd:
+        return None
+    try:
+        own = _token_integrity(_kernel32.GetCurrentProcess())
+    except PermissionError:
+        return None
+    if own is None:
+        return None
+    if own >= _HIGH_INTEGRITY:
+        return False                  # elevated ourselves: nothing on the desktop is above us
+    pid = wintypes.DWORD()
+    _user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+    if not pid.value:
+        return None
+    process = _kernel32.OpenProcess(_PROCESS_QUERY_LIMITED_INFORMATION, False, pid.value)
+    if not process:
+        return True                   # not even its basic information: an elevated process
+    try:
+        try:
+            other = _token_integrity(process)
+        except PermissionError:
+            return True               # its token is closed to a normal process: elevated
+        return None if other is None else other > own
+    finally:
+        _kernel32.CloseHandle(process)
+
+
+def window_at(x: int, y: int):
+    """The top-level window under screen point (x, y), or None: the one a
+    click there reaches (a notification or overlay drawn over the game
+    takes it, though the game is the foreground window)."""
+    if _user32 is None:
+        return None
+    hwnd = _user32.WindowFromPoint(wintypes.POINT(int(x), int(y)))
+    if not hwnd:
+        return None
+    return _user32.GetAncestor(hwnd, _GA_ROOT) or hwnd
+
+
+def window_title(hwnd) -> str:
+    if _user32 is None or not hwnd:
+        return ""
+    buf = ctypes.create_unicode_buffer(256)
+    _user32.GetWindowTextW(hwnd, buf, 256)
+    return buf.value
+
+
+def modifiers_held() -> Optional[set]:
+    """The modifier keys held on the real keyboard that the bot never presses
+    itself: {'shift', 'alt'} (Ctrl is left out, the quick skip holds it)."""
+    if _user32 is None:
+        return None
+    held = set()
+    if _user32.GetAsyncKeyState(_VK_SHIFT) & 0x8000:
+        held.add("shift")
+    if _user32.GetAsyncKeyState(_VK_MENU) & 0x8000:
+        held.add("alt")
+    return held
