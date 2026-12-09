@@ -115,13 +115,17 @@ def make_bot(screen, config=None, keep_shared=False):
     return bot, mouse, logs
 
 
-def play(bot, screen, seconds):
-    """Runs the click loop against the simulated screen in real time.
-    Returns the clicks as (in_circle_at_click_time, seconds_into_run)."""
+def play(bot, screen, seconds, min_clicks=0, cap=20.0):
+    """Runs the click loop against the simulated screen in real time, for
+    ``seconds`` and on until ``min_clicks`` clicks were made (at most ``cap``
+    seconds): a loaded machine runs fewer loops in the same time and gets
+    fewer chances at the moving fish, which says nothing about where the
+    clicks go. Returns the clicks as (in_circle_at_click_time, seconds_into_run)."""
     results = []
     mouse = bot.human.mouse
     t0 = time.perf_counter()
-    while time.perf_counter() - t0 < seconds:
+    while (time.perf_counter() - t0 < seconds
+           or (len(results) < min_clicks and time.perf_counter() - t0 < cap)):
         screen.t = time.perf_counter() - t0
         before = len(mouse.clicks)
         active, _ = bot.atomic_capture_and_click()
@@ -226,7 +230,7 @@ class SkinTests(unittest.TestCase):
         self.assertLess(profile.circle_radius, 42)
         self.assertGreater(profile.circle_radius, 33)
         # From here on every click has to be inside the real (small) circle
-        self._assert_all_in_circle(play(bot, screen, 3.0))
+        self._assert_all_in_circle(play(bot, screen, 3.0, min_clicks=3))
 
     def test_filled_disc_does_not_hide_the_fish(self):
         screen = SkinScreen(hsv_to_bgr(110, 200, 150), hsv_to_bgr(25, 230, 240),
@@ -234,7 +238,7 @@ class SkinTests(unittest.TestCase):
         bot, _mouse, _logs = adapt(self, screen)
         play(bot, screen, 1.6)
         self.assertFalse(bot.detector.learning)
-        self._assert_all_in_circle(play(bot, screen, 3.0))
+        self._assert_all_in_circle(play(bot, screen, 3.0, min_clicks=3))
 
     def test_textured_panel_with_timer_and_fish_colored_icon(self):
         fish = hsv_to_bgr(2, 210, 200)
@@ -243,7 +247,7 @@ class SkinTests(unittest.TestCase):
         bot, mouse, _logs = adapt(self, screen)
         play(bot, screen, 1.6)
         self.assertFalse(bot.detector.learning)
-        results = play(bot, screen, 3.0)
+        results = play(bot, screen, 3.0, min_clicks=3)
         self._assert_all_in_circle(results)
         # ... and each click is on the fish, not on the icon or the timer bar
         x, y, _, _ = SkinScreen.PANEL
@@ -257,7 +261,7 @@ class SkinTests(unittest.TestCase):
         play(bot, screen, 4.5)                       # learning + refined background
         self.assertFalse(bot.detector.learning, logs)
         self.assertTrue(bot.detector._background.complete)
-        self._assert_all_in_circle(play(bot, screen, 3.0), min_clicks=5)
+        self._assert_all_in_circle(play(bot, screen, 3.0, min_clicks=5), min_clicks=5)
 
     def test_learned_circle_is_reused_from_a_saved_profile(self):
         screen = SkinScreen(hsv_to_bgr(60, 180, 200), hsv_to_bgr(2, 210, 200), circle=(165, 95, 42))
@@ -273,7 +277,7 @@ class SkinTests(unittest.TestCase):
         self.assertTrue(bot2.wait_for_minigame_window(timeout=2.0))
         self.assertLessEqual(abs(bot2._circle_center[0] - 165), 4)   # known before any learning
         bot2._ring_turns_red = False   # simulated ring is never red: test the circle rule (see test_ring_gate.py)
-        self._assert_all_in_circle(play(bot2, screen2, 2.5))
+        self._assert_all_in_circle(play(bot2, screen2, 2.5, min_clicks=3))
 
 
 class ClickPredictionTests(unittest.TestCase):

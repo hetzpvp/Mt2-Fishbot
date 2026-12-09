@@ -50,9 +50,12 @@ class ClassicScaleRotationTests(unittest.TestCase):
             bar[100:100 + nh, 20:20 + nw] = icon
         frame = cv2.cvtColor(bar, cv2.COLOR_GRAY2BGR)
         self.polls = 0
+        self.stop_after = None       # polls after which the wait is ended (the bot "stops")
 
         def grab(*_):
             self.polls += 1
+            if self.stop_after is not None and self.polls >= self.stop_after:
+                bot.running = False
             return frame
         bot.capture_window_region = grab
         bot._last_frame_usable = True
@@ -112,7 +115,10 @@ class ClassicScaleRotationTests(unittest.TestCase):
     def test_every_scale_is_tried_while_the_icon_is_missing(self):
         FishingBot._classic_fish_last_scale = 1.4
         bot = self._bot(None)
-        found, per_poll = self._wait(bot, timeout=0.6)
+        # 30 polls, however long they take: a timeout of 0.6 s gave ~22 polls
+        # alone and too few to reach every scale in a fully loaded test run
+        self.stop_after = 30
+        found, per_poll = self._wait(bot, timeout=30.0)
         self.assertFalse(found)
         self.assertTrue(all(n <= self._per_scale() + FishingBot._CLASSIC_ROTATING_SCALES for n in per_poll),
                         per_poll)

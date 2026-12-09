@@ -2,6 +2,7 @@ import os
 import threading
 import time
 import unittest
+from unittest import mock
 
 import cv2
 import numpy as np
@@ -538,9 +539,23 @@ class ArmorQuickSkipTests(unittest.TestCase):
 
     def test_armor_on_another_page_is_clicked_on_its_page_then_the_page_comes_back(self):
         bot, screen, right, _logs = self._bot(armor_page=1, current_page=3)
-        t0 = time.perf_counter()
-        bot.quickskip()
-        self.assertLess(time.perf_counter() - t0, 1.0)
+        waits = []
+        real_wait = inventory_layout.wait_for_tab
+
+        def recording_wait(*args, **kwargs):
+            result = real_wait(*args, **kwargs)
+            waits.append(result)
+            return result
+        # The armor's tab shows at once here: the wait for it ends on its
+        # first looks, never on its timeout. (Was a 1.0 s wall-clock limit
+        # on the whole quick skip, 0.8 s of it the bot's own pacing: it
+        # failed under a fully loaded test run.)
+        with mock.patch.object(inventory_layout, "wait_for_tab", recording_wait):
+            bot.quickskip()
+        self.assertEqual(len(waits), 1)
+        ok, _waited, _active, _detail, looks = waits[0]
+        self.assertTrue(ok, waits[0])
+        self.assertLessEqual(looks, 2, waits[0])
         self.assertEqual(right, [(self.ARMOR, 1)])
         self.assertEqual(screen.tab_clicks, [1, 3])
         bot._restore_fill_page()                         # before the next inventory read
