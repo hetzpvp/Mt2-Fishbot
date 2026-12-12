@@ -1,11 +1,11 @@
-# MT2 Fishing Bot — v2.1.0
+# MT2 Fishing Bot — v2.1.1
 
 Free fishing-minigame bot for Metin2. No subscriptions, no licenses.
 **Built for educational and learning purposes only.**
 
-[Video tutorial](https://www.youtube.com/watch?v=kiR8BjUvBd8) · [Download v2.1.0](https://github.com/hetzpvp/Mt2-Fishbot/releases/latest) · [Discord server support](https://discord.gg/vZaHCRFqW7)
+[Video tutorial](https://www.youtube.com/watch?v=kiR8BjUvBd8) · [Download v2.1.1](https://github.com/hetzpvp/Mt2-Fishbot/releases/latest) · [Discord server support](https://discord.gg/vZaHCRFqW7)
 
-**Download v2.1.0:** [Windows .exe](https://github.com/hetzpvp/Mt2-Fishbot/releases/download/Mt2-Fishbot-v2.1.0/Fishing-Puzzle-Player-v2.1.0-windows.exe) · [Linux binary](https://github.com/hetzpvp/Mt2-Fishbot/releases/download/Mt2-Fishbot-v2.1.0/Fishing-Puzzle-Player-v2.1.0-linux.tar.gz) · [VirusTotal scan](https://www.virustotal.com/gui/file/6526cce0b8c85a9f7a9ae0ba9d9838cb59cb624e2fb826bcf79abaf5a835ff02) · [All releases](https://github.com/hetzpvp/Mt2-Fishbot/releases)
+**Download v2.1.1:** [Windows .exe](https://github.com/hetzpvp/Mt2-Fishbot/releases/download/Mt2-Fishbot-v2.1.1/Fishing-Puzzle-Player-v2.1.1-windows.exe) · [Linux binary](https://github.com/hetzpvp/Mt2-Fishbot/releases/download/Mt2-Fishbot-v2.1.1/Fishing-Puzzle-Player-v2.1.1-linux.tar.gz) · [VirusTotal scan](https://www.virustotal.com/gui/file/7a496ba77174249ff1e9336782ec5f063e32c3150eb28ed92f6e102e6c404700) · [All releases](https://github.com/hetzpvp/Mt2-Fishbot/releases)
 
 ![GUI](docs/gui_demo.png)
 
@@ -81,6 +81,7 @@ It contains what the bot did, what it saw (screenshots of the game window only, 
 
 ## Version history
 
+- **2.1.1** — Fish are dropped reliably again on GameForge servers, black screen captures and the horse quick skip no longer break drops
 - **2.1.0** — Translated into 10 languages, alerts when a bot stops on a problem, pauses when you move the mouse, safer bait counting, lighter jigsaw solver
 - **2.0.8** — Fishing and jigsaw never answer invites mid-action, jigsaw waits for late pieces and answers the game's own questions, slow-PC and blinking-icon fixes
 - **2.0.7** — Jigsaw places the blue line and red Z on more servers and never answers invites, classic fishing ignores emotes and chat lines and sees bites at any zoom and on snow, display scaling and HDR fixes

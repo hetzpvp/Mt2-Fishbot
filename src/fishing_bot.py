@@ -592,6 +592,9 @@ class FishingBot:
         # The held-item probe saw an item that a drop dialog then proved was
         # on the cursor: from then on its "nothing held" is trusted too.
         self._held_probe_proven = False
+        # A right-click on a living fish was seen answered in this window
+        # (opened, killed): its later answers are waited for longer
+        self._fish_click_answered = False
         self._catches_recognized = 0      # catches identified this run
         self._unrecognized_in_a_row = 0   # catches that filled a slot but were not identified
         self._armor_refusal = None        # last reason the armor quick skip was not sent
@@ -1286,16 +1289,27 @@ class FishingBot:
                                  f"(stack counts drawn big)", tag=self.diag_tag)
             time.sleep(left)
 
+    _BLACK_RETAKES = 2    # inventory captures taken again when one comes back black
+
     def capture_inventory_area(self) -> np.ndarray:
         """Captures the inventory strip (see _inventory_rect). Never while
         Ctrl is down: the stack counts are drawn bigger then."""
         self._wait_ctrl_redrawn()
         if not self._stop_if_window_unavailable():
             rel = self._inventory_rect()
-            frame = self._grab(*rel)
-            if diag.ENABLED:
-                self._diag_inv_rect = rel
-                self._diag_capture("inventory strip", rel, frame)
+            # A single capture now and then comes back black (about 1 in 20
+            # on diag 20261212_224409's client). Read as the bag, it is a
+            # full page, a fish still in its slot, an item on the cursor:
+            # taken again at once. One that stays black is reported as it is.
+            for attempt in range(self._BLACK_RETAKES + 1):
+                frame = self._grab(*rel)
+                if diag.ENABLED:
+                    self._diag_inv_rect = rel
+                    self._diag_capture("inventory strip", rel, frame)
+                if attempt == self._BLACK_RETAKES or frame_usable(frame):
+                    break
+                self.capture.invalidate()
+                time.sleep(0.02)
             self._note_frame(frame)
             if frame is not None:
                 scale = self._ui_scale()
@@ -1583,10 +1597,45 @@ class FishingBot:
                  tag=self.diag_tag)
         return False
 
+    def _find_on_page(self, filename: str, wait: float = 0.0) -> Optional[Tuple[int, int]]:
+        """The slot of the page shown that holds ``filename`` (its strip
+        position), looking for up to ``wait`` seconds, or None. Each place
+        its template scores at is confirmed by identifying that slot."""
+        entry = self._load_template_cache().get(filename)
+        if entry is None:
+            return None
+        template, half_w, half_h = entry
+        deadline = time.perf_counter() + wait
+        while self.running:
+            frame = self._usable_inventory(timeout=0.3)
+            if frame is not None:
+                gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+                if template.shape[0] <= gray.shape[0] and template.shape[1] <= gray.shape[1]:
+                    result = cv2.matchTemplate(gray, template, cv2.TM_CCOEFF_NORMED)
+                    for _ in range(8):
+                        _, score, _, (lx, ly) = cv2.minMaxLoc(result)
+                        if score < 0.80:
+                            break
+                        cx, cy = lx + half_w, ly + half_h
+                        match = self.identify_item_in_inventory(
+                            frame, roi=(max(0, cx - 22), max(0, cy - 22), cx + 22, cy + 22))
+                        if match and match[0] == filename and abs(match[1][0] - cx) < 10 \
+                                and abs(match[1][1] - cy) < 10:
+                            return match[1]
+                        result[max(0, ly - 10):ly + 11, max(0, lx - 10):lx + 11] = -1.0
+            if time.perf_counter() >= deadline:
+                return None
+            time.sleep(0.1)
+        return None
+
     def _item_in_slot(self, inv_x: int, inv_y: int) -> Optional[str]:
-        """The template name of what the slot at (inv_x, inv_y) holds now, or None."""
+        """The template name of what the slot at (inv_x, inv_y) holds now, or
+        None (also when the capture shows nothing)."""
+        frame = self._usable_inventory(timeout=0.3)
+        if frame is None:
+            return None
         match = self.identify_item_in_inventory(
-            self.capture_inventory_area(), roi=(max(0, inv_x - 22), max(0, inv_y - 22), inv_x + 22, inv_y + 22))
+            frame, roi=(max(0, inv_x - 22), max(0, inv_y - 22), inv_x + 22, inv_y + 22))
         if match and abs(match[1][0] - inv_x) < 10 and abs(match[1][1] - inv_y) < 10:
             return match[0]
         return None
@@ -1816,6 +1865,14 @@ class FishingBot:
     # were still there.
     _SLOT_ANSWER_WAIT = 1.0
     _SLOT_QUIET = 0.15     # ... and the slot must then stay unchanged this long
+    # The right-click before a drop: a pickup sent before the game's answer
+    # is undone by it (the item leaves the cursor), so the drop fails. The
+    # answer came 0.3-0.8 s after the click with two clients on a GameForge
+    # server (diag 20261212_224409). Waited for that long once the game was
+    # seen answering one; a game that does not open fish costs no more than
+    # _SLOT_ANSWER_WAIT per drop.
+    _DROP_ANSWER_WAIT = 1.5
+    _DEAD_LANDING_WAIT = 0.3   # a living fish that left its slot: its dead kind may land a moment later
 
     @contextmanager
     def _input_lock_released(self, why: str, priority: int = input_lock.NORMAL):
@@ -1847,12 +1904,51 @@ class FishingBot:
         self.human.sleep(self._UI_SETTLE)
         self.human.click(button=button, hold=self._UI_HOLD)
 
+    def _usable_inventory(self, timeout: float = 0.5) -> Optional[np.ndarray]:
+        """A fresh capture of the inventory strip that shows a picture, or
+        None when the capture stays black or flat for ``timeout`` seconds.
+        A black frame says nothing about the slots: read as one, it once
+        turned a drop that had worked into "still in its slot" (diag
+        20261212_224409, about 1 capture in 20 came back black there)."""
+        deadline = time.perf_counter() + timeout
+        while True:
+            self.capture.invalidate()
+            frame = self.capture_inventory_area()
+            if self._last_frame_usable:
+                return frame
+            if time.perf_counter() >= deadline or not self.running:
+                return None
+            time.sleep(0.03)
+
+    # GameForge clients draw a new item with a glow until the cursor passes
+    # over its slot (diag 20261212_224409). Read with the glow, the slot
+    # changed the moment the cursor reached it for a right-click, and that
+    # change was taken for the game's answer: the drop went on, the real
+    # answer (the fish killed, 0.6-0.8 s after the click) took the item off
+    # the cursor, and no drop dialog came. The cursor goes over the slot
+    # first, then off it (its tooltip would cover the slot) for this long
+    # before the slot is read.
+    _GLOW_CLEAR = 0.08
+    _TOOLTIP_GONE = 0.05
+
+    def _slot_before_right_click(self, inv_x: int, inv_y: int, slot_screen: Tuple[int, int],
+                                 rest_screen: Tuple[int, int]) -> Optional[np.ndarray]:
+        """The slot's picture before a right-click on it, with a new item's
+        glow already gone (see _GLOW_CLEAR). Input lock held, window in
+        front; the cursor ends at ``rest_screen``."""
+        self.human.move_to(*slot_screen)
+        time.sleep(self._GLOW_CLEAR)
+        self.human.move_to(*rest_screen)
+        time.sleep(self._TOOLTIP_GONE)
+        return self._slot_patch(self._usable_inventory(), inv_x, inv_y)
+
     def _wait_slot_answer(self, before: Optional[np.ndarray], x: int, y: int,
                           wait: Optional[float] = None) -> bool:
         """After a click on the slot at (x, y): waits until the slot looks
         different from ``before`` and has stopped changing, or ``wait``
         seconds passed. True when it changed (item gone, killed, stack
-        down). Needs neither the lock nor the focus."""
+        down). Needs neither the lock nor the focus. Captures that show
+        nothing (black, flat) are skipped."""
         if before is None:
             time.sleep(2 * self._t_open_wait)
             return False
@@ -1862,7 +1958,8 @@ class FishingBot:
         last = None
         while self.running:
             self.capture.invalidate()
-            now_patch = self._slot_patch(self.capture_inventory_area(), x, y)
+            frame = self.capture_inventory_area()
+            now_patch = self._slot_patch(frame, x, y) if self._last_frame_usable else None
             now = time.perf_counter()
             if now_patch is not None and now_patch.shape == before.shape:
                 change, strong, changed = self._patch_change(before, now_patch)
@@ -1884,9 +1981,16 @@ class FishingBot:
                              f"{wait:.2f}s", tag=self.diag_tag)
         return changed_at is not None
 
+    def _slot_occupied(self, x: int, y: int) -> bool:
+        """Is there an item in the slot at (x, y)? From a capture that shows
+        something; when none does, yes (nothing is taken for gone)."""
+        frame = self._usable_inventory()
+        return frame is None or self._is_item_at_position(frame, x, y)
+
     def _slot_changed(self, before: Optional[np.ndarray], x: int, y: int) -> bool:
-        """Does the slot look different from ``before`` (stack count down)?"""
-        after = self._slot_patch(self.capture_inventory_area(), x, y)
+        """Does the slot look different from ``before`` (stack count down)?
+        Not from a capture that shows nothing."""
+        after = self._slot_patch(self._usable_inventory(), x, y)
         if before is None or after is None or before.shape != after.shape:
             return False
         change, strong, changed = self._patch_change(before, after)
@@ -2923,28 +3027,52 @@ class FishingBot:
                 win_cy = win_top + win_height // 2
 
                 lent_away = []      # the lock was had by another window during the right-click answer
+                dead_elsewhere = []   # the dead kind to look for once the lock is let go
+
+                def wait_for_answer(before) -> None:
+                    """Until the game has answered the right-click: the slot
+                    changed and no longer holds this very fish. A slot that
+                    changed but still reads as it only changed its look (a
+                    glow, a sparkle): watched on from there."""
+                    longest = self._DROP_ANSWER_WAIT if self._fish_click_answered else self._SLOT_ANSWER_WAIT
+                    deadline = time.perf_counter() + longest
+                    while before is not None:
+                        left = deadline - time.perf_counter()
+                        if left <= 0 or not self._wait_slot_answer(before, inv_x, inv_y, wait=left):
+                            return
+                        if self._item_in_slot(inv_x, inv_y) != filename:
+                            self._fish_click_answered = True
+                            return
+                        if time.perf_counter() >= deadline:
+                            return
+                        diag.log("ANALYSIS", f"slot ({inv_x},{inv_y}) changed but still holds {filename}: "
+                                             f"not the game's answer yet, watching on", tag=self.diag_tag)
+                        before = self._slot_patch(self._usable_inventory(), inv_x, inv_y)
 
                 def right_click_and_check() -> bool:
                     """Right-clicks the item; True when it is still there
                     once the game has answered."""
-                    before = self._slot_patch(self.capture_inventory_area(), inv_x, inv_y)
+                    # Read with a new item's glow gone, the cursor off the
+                    # slot so a tooltip does not hide what is in it
+                    before = self._slot_before_right_click(inv_x, inv_y, (screen_x, screen_y), (win_cx, win_cy))
                     self._ui_click(screen_x, screen_y, button='right')
-                    # Off the slot, so a tooltip does not hide what is in it
                     self.human.move_to(win_cx, win_cy)
                     if input_lock.contended() and self.config.get("lend_mouse_in_waits", True):
-                        # Up to 1 s of watching the slot (all of it when the
+                        # Up to 1-1.5 s of watching the slot (all of it when the
                         # fish cannot be opened), nothing on the cursor: the
                         # other windows get the mouse meanwhile
                         # (docs/perf-audit-2026-12-07.md)
                         with self._input_lock_released("drop: the game answers the right-click") as lent:
-                            self._wait_slot_answer(before, inv_x, inv_y)
+                            wait_for_answer(before)
                         if lent.others:
                             lent_away.append(True)
                             if not (self.running and not self.paused and self._focus(force=True)):
                                 raise _DropInterrupted()
                     else:
-                        self._wait_slot_answer(before, inv_x, inv_y)
-                    return self._is_item_at_position(self.capture_inventory_area(), inv_x, inv_y)
+                        wait_for_answer(before)
+                    frame = self._usable_inventory()
+                    # Nothing seen: taken as still there, so the drop check decides
+                    return frame is None or self._is_item_at_position(frame, inv_x, inv_y)
 
                 if action == 'drop':
                     confirm_pos = self.config.get('confirm_button_pos')
@@ -2964,6 +3092,14 @@ class FishingBot:
 
                     diag.log("DECISION", f"drop {fish_name}: {'still in slot -> drop sequence' if still_there else 'gone after the right-click (opened instead)'}",
                              tag=self.diag_tag)
+                    if not still_there and try_open and self._fish_of(filename):
+                        # Opened, or killed: a dead fish joins a stack of its
+                        # kind elsewhere on the page when there is one (diag
+                        # 20261212_224409: "Toter Mandarinfisch" went onto
+                        # another slot's stack and stayed in the bag).
+                        dead = f"{self._fish_of(filename)}_dead.png"
+                        if normalize_fish_action((self.config.get('fish_actions') or {}).get(dead), dead) == 'drop':
+                            dead_elsewhere.append(dead)
                     if still_there and try_open:
                         # The right-click may have killed the fish: the slot
                         # then holds its dead kind, which has its own action.
@@ -3007,6 +3143,13 @@ class FishingBot:
                             finally:
                                 self._drop_filename = None
                                 self._drop_durations.append(time.perf_counter() - drop_start)
+            if dead_elsewhere and self.running and not self.paused:
+                found = self._find_on_page(dead_elsewhere[0], wait=self._DEAD_LANDING_WAIT)
+                diag.log("DECISION", f"{fish_name} left its slot: its dead kind "
+                                     f"{'at ' + str(found) if found else 'not seen on this page (opened)'}",
+                         tag=self.diag_tag)
+                if found:
+                    return self._handle_item(dead_elsewhere[0], found[0], found[1], 'drop', label)
             return True
         except _DropInterrupted:
             # Paused, stopped or the window not back in front after the lock
@@ -3046,19 +3189,22 @@ class FishingBot:
                 self._log(T("{label}Opening: {fish_name}", label=label, fish_name=fish_name))
                 # The slot before the click: a stack that shrank by one was
                 # opened although its slot still holds an item.
-                before = self._slot_patch(self.capture_inventory_area(), inv_x, inv_y)
-                self._ui_click(*self._inv_to_screen(inv_x, inv_y, win_left, win_top), button='right')
+                # (read with a new item's glow gone: see _GLOW_CLEAR)
+                slot_screen = self._inv_to_screen(inv_x, inv_y, win_left, win_top)
+                rest = (win_left + win_width // 2, win_top + win_height // 2)
+                before = self._slot_before_right_click(inv_x, inv_y, slot_screen, rest)
+                self._ui_click(*slot_screen, button='right')
                 # Off the slot, so a tooltip does not hide what is in it
-                self.human.move_to(win_left + win_width // 2, win_top + win_height // 2)
+                self.human.move_to(*rest)
             # Until the game has answered: read too early, a slow open looked
             # like a fish that did not open
             self._wait_slot_answer(before, inv_x, inv_y)
-            still_there = self._is_item_at_position(self.capture_inventory_area(), inv_x, inv_y)
+            still_there = self._slot_occupied(inv_x, inv_y)
             if still_there:
                 diag.log("DECISION", f"{fish_name} still there after opening: checking again in "
                                      f"{self._t_dead_check:.2f}s", tag=self.diag_tag)
                 time.sleep(self._t_dead_check)
-                still_there = self._is_item_at_position(self.capture_inventory_area(), inv_x, inv_y)
+                still_there = self._slot_occupied(inv_x, inv_y)
             if still_there and self._slot_changed(before, inv_x, inv_y):
                 # A stack: one was opened, the rest stays in the slot. Not a
                 # dead fish — the next catch adds to it and is opened again.
@@ -3177,8 +3323,10 @@ class FishingBot:
         x1, x2 = a[0] - self._START_PROBE_HALF_W, a[0] + self._START_PROBE_HALF_W + 1
 
         def region():
-            self.capture.invalidate()
-            f = self.capture_inventory_area()
+            # A black capture against a real one is "an item there" (it
+            # stopped a start in the simulator's black-capture replay of
+            # diag 20261212_224409): only captures that show something
+            f = self._usable_inventory(timeout=0.3)
             if f is None or y1 < 0 or x1 < 0 or y2 > f.shape[0] or x2 > f.shape[1]:
                 return None
             g = cv2.cvtColor(f, cv2.COLOR_BGR2GRAY) if f.ndim == 3 else f
@@ -3264,9 +3412,18 @@ class FishingBot:
 
         drop_pt = (int(drop_pos[0]), int(drop_pos[1])) if drop_pos else None
         confirm_pt = (int(confirm_pos[0]), int(confirm_pos[1]))
-        # What the button areas look like with no dialog up
-        base_drop = dialog_watch.read_patch(grab, drop_pt) if drop_pt else None
-        base_confirm = dialog_watch.read_patch(grab, confirm_pt)
+        # What the button areas look like with no dialog up. Not from a
+        # capture that shows nothing: every later read would differ from it.
+        def baseline(pt):
+            deadline = time.perf_counter() + 0.3
+            while True:
+                patch = dialog_watch.read_patch(grab, pt)
+                if frame_usable(patch) or time.perf_counter() >= deadline or not self.running:
+                    return patch
+                time.sleep(0.03)
+
+        base_drop = baseline(drop_pt) if drop_pt else None
+        base_confirm = baseline(confirm_pt)
 
         # The picked-up item stays drawn in its own slot, so the slot cannot
         # tell whether it is on the cursor. An empty slot with the cursor
@@ -3279,8 +3436,8 @@ class FishingBot:
         def probe_patch():
             self.human.move_to(*probe_screen)
             time.sleep(0.03)
-            self.capture.invalidate()
-            return self._slot_patch(self.capture_inventory_area(), probe[0], probe[1])
+            # A black frame against a real one is "held" (None: not seen)
+            return self._slot_patch(self._usable_inventory(timeout=0.3), probe[0], probe[1])
 
         probe_base = probe_patch() if probe else None
         # Whether the pickup click was sent (before it, nothing can be on the
@@ -3336,10 +3493,13 @@ class FishingBot:
             if move:
                 self.human.move_to(*ground_screen)
                 time.sleep(0.03)
+            # A capture that shows nothing is no answer (diag
+            # 20261212_224409: black frames between two "empty" reads made a
+            # dropped fish "still in its slot"). None seen at all: there.
             deadline = time.perf_counter() + wait
             while True:
-                self.capture.invalidate()
-                there = self._is_item_at_position(self.capture_inventory_area(), inv_x, inv_y)
+                frame = self._usable_inventory()
+                there = frame is None or self._is_item_at_position(frame, inv_x, inv_y)
                 if not there or time.perf_counter() >= deadline or not self.running:
                     return there
                 time.sleep(0.05)
@@ -3465,15 +3625,36 @@ class FishingBot:
     def _drop_place_covered(self, grab, points) -> Optional[str]:
         """Before the ground click of a drop: does anything already cover a
         button point (``points``: (point, baseline) pairs, the baselines read
-        before the pickup)? What it is, or None."""
+        before the pickup)? What it is, or None.
+
+        A dialog is drawn still. An area that keeps changing is the world:
+        the character fading in and out as it gets on or off the horse
+        (quick skip) stands where the dialogs open, and was taken for
+        someone else's dialog (diag 20261212_224409: 5-10 gray levels per
+        40 ms, a dialog under 3). A capture that shows nothing covers
+        nothing."""
         self.capture.invalidate()
         for pt, base in points:
             if pt is None or base is None:
                 continue
-            diff = dialog_watch.difference(base, dialog_watch.read_patch(grab, pt))
-            if diff is not None and diff >= dialog_watch.CHANGED:
+            prev = None
+            for i in range(dialog_watch.STABLE_READS):
+                patch = dialog_watch.read_patch(grab, pt)
+                diff = dialog_watch.difference(base, patch)
+                if diff is None or diff < dialog_watch.CHANGED or not frame_usable(patch):
+                    break
+                if prev is not None and dialog_watch.difference(patch, prev) >= dialog_watch.STABLE:
+                    diag.log("ANALYSIS", f"the area at {tuple(pt)} changed by {diff:.0f} but keeps moving: "
+                                         f"the world, not a dialog", tag=self.diag_tag)
+                    break
+                prev = patch
+                if i + 1 < dialog_watch.STABLE_READS:
+                    time.sleep(self._COVER_READ_GAP)
+            else:
                 return f"the area at {tuple(pt)} changed by {diff:.0f}"
         return None
+
+    _COVER_READ_GAP = 0.04
 
     _CONFIRM_RETRIES = 1      # Confirm clicks sent again while the dialog still shows
     _DROP_EMPTY_WAIT = 1.0    # longest wait for the slot to empty after Confirm
@@ -4490,11 +4671,15 @@ class FishingBot:
                             self._was_paused = True
                         return None
                     win_left, win_top, win_width, win_height = self.window_manager.get_window_rect()
-                    before = self._slot_patch(self.capture_inventory_area(), inv_x, inv_y)
-                    self._ui_click(*self._inv_to_screen(inv_x, inv_y, win_left, win_top), button='right')
-                    self.human.move_to(win_left + win_width // 2, win_top + win_height // 2)
+                    # A stack that shrank by one is told by this picture: read
+                    # with a new item's glow gone (see _GLOW_CLEAR)
+                    slot_screen = self._inv_to_screen(inv_x, inv_y, win_left, win_top)
+                    rest = (win_left + win_width // 2, win_top + win_height // 2)
+                    before = self._slot_before_right_click(inv_x, inv_y, slot_screen, rest)
+                    self._ui_click(*slot_screen, button='right')
+                    self.human.move_to(*rest)
                 self._wait_slot_answer(before, inv_x, inv_y)
-                gone = not self._is_item_at_position(self.capture_inventory_area(), inv_x, inv_y)
+                gone = not self._slot_occupied(inv_x, inv_y)
                 key = (page, inv_x, inv_y)
                 if gone:
                     self._bait_queue.pop(0)

@@ -68,6 +68,18 @@ awkward clients and connections the bot has to cope with:
                     behind the windows changes at the first such cast
 - ``answer_delay``  a right-click on an item is answered this long after it
                     (the server): the item opens / goes on the rod only then
+- ``new_item_glow``  a caught item (and a fish killed by a right-click) is
+                    drawn with a glow until the cursor passes over its slot
+                    (GameForge clients, diag 20261212_224409)
+- ``kill_chance``   share of right-clicks on a living fish that kill it: its
+                    dead kind takes the slot, or joins a stack of that kind
+                    elsewhere on the page when there is one (``stats["killed"]``,
+                    ``stats["killed_onto_stack"]``). An item picked up from the
+                    slot before the answer leaves the cursor
+- ``button_fade_on_pickup``  this many pickups set the world behind the
+                    dialog buttons fading (the character getting on or off the
+                    horse fades in and out there): up 60 gray levels over
+                    0.3 s, back over the next 0.3 s
 
 Real-client options (measured on the two-client session in diagnostics
 20261120_195925: 330 casts, 324 games, a 10 fps recording of each window;
@@ -321,7 +333,8 @@ class FishingGame:
                  slow_mount_chance=0.0, slow_mount_time=0.3, mount_key="g", direct_yes_no=False,
                  dialog_steps=None, shift_confirm_world=False, drop_completes=False,
                  catch_names=None, min_key_hold=0.0, invite_on_pickup=0, invite_at_ground=0,
-                 invite_ttl=2.0, casts_stop_after=None, stop_moves_world=False):
+                 invite_ttl=2.0, casts_stop_after=None, stop_moves_world=False, new_item_glow=False,
+                 kill_chance=0.0, button_fade_on_pickup=0):
         self.W, self.H = size
         # After this many casts no cast works any more (the chat box left
         # open, the rod out of hand, ...). With ``stop_moves_world`` the
@@ -382,6 +395,11 @@ class FishingGame:
         self.popup_chance = popup_chance
         self._popup = None                 # (x, y, w, h, bgr, from, until)
         self.answer_delay = answer_delay
+        self.new_item_glow = new_item_glow
+        self.glowing = set()               # (page, slot) drawn with the new-item glow
+        self.kill_chance = kill_chance
+        self.button_fade_on_pickup = button_fade_on_pickup
+        self._fades = []                   # start times of the fades behind the dialog buttons
         self.lost_confirm_clicks = lost_confirm_clicks
         self._answers = []                 # (time, page, slot, name) right-clicks not answered yet
         self.fish_bait = None              # the bait fish on the rod
@@ -442,7 +460,7 @@ class FishingGame:
 
         self.stats = dict(casts=0, casts_ignored=0, casts_without_bait=0, games=0, hits=0,
                           misses=0, clicks_ignored=0, caught=0, timeouts=0, opened=0, dropped=0,
-                          drop_cancelled=0, inventory_full=0, stray_clicks=0, casts_cancelled=0,
+                          drop_cancelled=0, inventory_full=0, killed=0, killed_onto_stack=0, stray_clicks=0, casts_cancelled=0,
                           popups=0, blocked_ground_clicks=0, lost_drop_buttons=0, fish_bait_used=0,
                           fish_bait_replaced=0, casts_with_fish_bait=0, walks=0,
                           lost_confirm_clicks=0, tuna_dialogs=0, tuna_stray_clicks=0,
@@ -481,6 +499,13 @@ class FishingGame:
                     # among the random catches (same dice)
                     (self._extra_items if name in NOT_CAUGHT else self._items)[name] = img
         self._item_names = sorted(self._items)
+        if inventory and self._slot_img is not None:
+            for living in self._item_names:
+                dead = living.replace("_living.jpg", "_dead.png")
+                path = os.path.join(ASSETS, dead)
+                img = cv2.imread(path) if dead != living and os.path.exists(path) else None
+                if img is not None:
+                    self._extra_items[dead] = cv2.resize(img, (SLOT, SLOT)) if img.shape[:2] != (SLOT, SLOT) else img
         self._items.update(self._extra_items)
         if prefill and self._item_names:
             self._prefill(prefill)
@@ -750,10 +775,12 @@ class FishingGame:
             self._catch_i += 1
         else:
             name = self.rng.choice(self._item_names)
-        for page in self.pages:
+        for index, page in enumerate(self.pages):
             for slot in range(INV_COLS * INV_ROWS):
                 if slot not in page:
                     page[slot] = name
+                    if self.new_item_glow:
+                        self.glowing.add((index, slot))
                     return
         self.stats["inventory_full"] += 1
 
@@ -761,6 +788,10 @@ class FishingGame:
 
     def move(self, x, y):
         self.cursor = (int(x), int(y))
+        if self.glowing:
+            slot = self._slot_at(x, y)
+            if slot is not None:
+                self.glowing.discard((self.page, slot))
 
     MODIFIERS = ("ctrl", "ctrl_l", "ctrl_r", "Key.ctrl", "Key.ctrl_l")
 
@@ -1051,6 +1082,9 @@ class FishingGame:
                     if self.pickup_hides_slot:
                         del page[slot]
                     self.carrying = (self.page, slot, name)
+                    if self.button_fade_on_pickup > 0:
+                        self.button_fade_on_pickup -= 1
+                        self._fades.append(now)
                     if self.invite_on_pickup > 0:
                         self.invite_on_pickup -= 1
                         self._open_invite(now + 0.05)
@@ -1082,6 +1116,7 @@ class FishingGame:
     def _forget_slot(self, page, slot):
         self.stacks.pop((page, slot), None)
         self.animated.pop((page, slot), None)
+        self.glowing.discard((page, slot))
 
     def _answer_right_click(self, page_index, slot, name):
         """The game's answer to a right-click on ``name``: a bait fish goes
@@ -1097,6 +1132,9 @@ class FishingGame:
             self.bait_ready = True
             self.stats["fish_bait_used"] += 1
             self._emit("bait fish on the rod", name)
+        elif "_living" in name and self.kill_chance and self.rng.random() < self.kill_chance:
+            self._kill(page_index, slot, name)
+            return
         elif "_living" in name and self.rng.random() >= self.dead_fish_chance:
             gone = True
             self.stats["opened"] += 1
@@ -1117,6 +1155,42 @@ class FishingGame:
                 # Picked up meanwhile: the held copy goes with it
                 self.carrying = None
                 self.dialog = None
+
+    def _kill(self, page_index, slot, name):
+        """A right-click killed the living fish ``name``: its dead kind
+        takes the slot, or joins a stack of that kind elsewhere on the page.
+        Picked up meanwhile: the item is no longer on the cursor."""
+        page = self.pages[page_index]
+        dead = name.replace("_living.jpg", "_dead.png")
+        if dead not in self._items:
+            return
+        self.stats["killed"] += 1
+        self._emit("killed", name)
+        stack = next((s for s, n in page.items() if n == dead and s != slot), None)
+        if stack is not None:
+            self.stats["killed_onto_stack"] += 1
+            self.stacks[(page_index, stack)] = self.stacks.get((page_index, stack), 1) + 1
+            del page[slot]
+            self._forget_slot(page_index, slot)
+            mark = stack
+        else:
+            page[slot] = dead
+            mark = slot
+        if self.new_item_glow:
+            self.glowing.add((page_index, mark))
+        if self.carrying is not None and self.carrying[:2] == (page_index, slot):
+            self.carrying = None
+            self.dialog = None
+
+    def _fade_offset(self, now):
+        """Gray levels the world behind the dialog buttons is off by now:
+        each fade goes 60 levels up over 0.3 s and back over 0.3 s."""
+        offset = 0.0
+        for start in self._fades:
+            t = now - start
+            if 0.0 <= t < 0.6:
+                offset += 60.0 * (t / 0.3 if t < 0.3 else (0.6 - t) / 0.3)
+        return offset
 
     # ----------------------------------------------------------------- render
 
@@ -1144,6 +1218,9 @@ class FishingGame:
                 cell = frame[y + 2:y + SLOT - 2, x + 2:x + SLOT - 2].astype(np.float32)
                 frame[y + 2:y + SLOT - 2, x + 2:x + SLOT - 2] = np.clip(
                     cell + glow * np.array((120, 90, 60), np.float32), 0, 255).astype(np.uint8)
+            if name and key in self.glowing:
+                # a bluish white rim inside the slot's frame; the icon stays as it is
+                cv2.rectangle(frame, (x + 2, y + 2), (x + SLOT - 3, y + SLOT - 3), (255, 215, 190), 2)
             count = self.stacks.get(key) if name else None
             if count:
                 # Ctrl held: the real client draws every count bigger and bolder
@@ -1369,6 +1446,11 @@ class FishingGame:
             frame = self.background.copy()
             if self._walkers:
                 self._draw_world(frame, now)
+            if self._fades:
+                offset = self._fade_offset(now)
+                x0, y0 = self.W // 2 - 85, self.H // 2 + 5
+                area = frame[y0:y0 + 60, x0:x0 + 80].astype(np.float32)
+                frame[y0:y0 + 60, x0:x0 + 80] = np.clip(area + offset, 0, 255).astype(np.uint8)
             if self.tuna is not None:
                 self._draw_tuna(frame, now)
                 return frame
