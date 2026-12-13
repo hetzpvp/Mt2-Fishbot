@@ -347,10 +347,15 @@ class CatchHandlingTests(unittest.TestCase):
         t0 = time.perf_counter()
         match, _frame = bot._find_new_item(allow_extra=True, baseline=bot.capture_inventory_area(),
                                            defer_late=True)
+        returned = time.perf_counter()
         self.assertIsNone(match)
-        self.assertLess(time.perf_counter() - t0, 0.35)       # one look and scan, not the 0.6 s left
+        # Back before the late wait is over (it is left to the watch after
+        # the cast), not at its end. Not a fixed number of seconds: one look
+        # and scan under load took 0.37-0.41 s against a 0.35 s limit
+        # (2.1.2 publish runs).
         baseline, game_end, until = bot._late_watch
         self.assertAlmostEqual(until - game_end, bot._t_catch_wait + bot._CATCH_EXTRA_WAIT, places=2)
+        self.assertLess(returned, until, f"returned {returned - t0:.2f}s after the call, at the late wait's end")
 
     def test_late_item_is_found_by_the_watch_after_the_cast(self):
         game, bot = self._bot(living_world=False, catch_chance=1.0, catch_delay=(0.1, 0.1))
@@ -395,7 +400,14 @@ class CatchHandlingTests(unittest.TestCase):
             self.assertIsNotNone(match)
             bot._mark_occupied(*match[1])
         self.assertEqual(len(bot._landing_seen), bot._LANDING_SAMPLES)
-        self.assertLess(bot._learned_landing(), 0.6)
+        # The wait follows the landings seen (each at least the 0.2 s since
+        # the game's end plus the 0.1 s the item took), and is shorter than
+        # the one used until then. Not a fixed number of seconds: a slow
+        # capture under load added to a landing and failed "< 0.6" now and
+        # then (2.1.2 publish run, 0.601; 2 in 6 runs alone on 2.1.1).
+        self.assertTrue(all(s >= 0.29 for s in bot._landing_seen), bot._landing_seen)
+        self.assertAlmostEqual(bot._learned_landing(), max(bot._landing_seen) + bot._LANDING_MARGIN, places=6)
+        self.assertLess(bot._learned_landing(), bot._t_catch_wait + bot._CATCH_EXTRA_WAIT)
 
     def test_a_slot_filled_by_an_unrecognized_catch_forgets_the_landings(self):
         _game, bot = self._bot(living_world=False)
