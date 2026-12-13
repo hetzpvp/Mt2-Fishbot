@@ -30,6 +30,8 @@ is the world behind the Confirm button moving: every ``flicker_period``
 seconds its gray goes up by that much and back (a real character's idle
 animation there changed the watched patch by up to 15). ``stray_color``
 draws a small patch of no piece's color under an empty cursor.
+``crate_tooltip`` draws a crate's tooltip over everything (the dialogs'
+message line included) while the cursor is on a filled crate slot.
 ``lose_result_clicks`` drops that many clicks on the result dialog's OK. ``world_clicks``
 counts left clicks that hit nothing but the world (on a real client the
 character walks there).
@@ -118,7 +120,7 @@ class JigsawGame:
                  refuse_places=0, answer_delay=0.0, clears_at_result=False, place_delay=0.0,
                  stray_discard_on_board=(), hide_on_discard=False, stale_dialog=0.0, decoy_at_result=None,
                  scene_change_after=None, scene_change_area=None, pressed_after_lost=False,
-                 hover_lit=0):
+                 hover_lit=0, crate_tooltip=False):
         self.left, self.top = left, top
         # (x, y, seconds): when a board completes, some other panel with a
         # button shows at (x, y) for that long, from before the result does
@@ -136,6 +138,10 @@ class JigsawGame:
         # the result's OK drawn this much brighter while the cursor is on it
         # (a real client lights its buttons on hover)
         self.hover_lit = hover_lit
+        # a filled crate slot under the cursor shows the crate's tooltip,
+        # drawn over everything, dialogs included, down over the dialog's
+        # message line (a real client at 800x600: diag 20261213_151033)
+        self.crate_tooltip = crate_tooltip
         self.result_pressed = False
         self.decoy_until = 0.0
         self.decoy_clicks = 0
@@ -670,6 +676,8 @@ class JigsawGame:
             self.invite_shown = True
             cv2.rectangle(frame, (CONFIRM[0] + 50, CONFIRM[1] - 12), (CONFIRM[0] + 90, CONFIRM[1] + 12),
                           (self.dialog_shade,) * 3, -1)      # its No
+        if self.crate_tooltip:
+            self._draw_crate_tooltip(frame)
         hidden = self.dialog == "place" or (self.hide_on_discard and self.dialog == "discard")
         if self._holding() and not hidden:
             # A real client stops drawing the piece while it asks where to place it
@@ -680,6 +688,19 @@ class JigsawGame:
             x, y = self.cursor
             cv2.rectangle(frame, (x - 3, y - 7), (x + 3, y + 7), (200, 145, 160), -1)
         return frame
+
+    def _draw_crate_tooltip(self, frame):
+        cx, cy = self.cursor
+        for section, (sx, sy) in self.slot_pos.items():
+            if self.slots[section] > 0 and abs(cx - sx) <= 16 and abs(cy - sy) <= 16:
+                x1, y1, x2, y2 = cx - 60, cy + 18, min(W, cx + 120), min(H, cy + 92)
+                box = frame[y1:y2, x1:x2]
+                box[:] = (box.astype(np.uint16) * 2 // 5).astype(np.uint8)   # see-through dark box
+                cv2.rectangle(frame, (x1, y1), (x2 - 1, y2 - 1), (120, 120, 120), 1)
+                for i, line in enumerate(("Fish Puzzle Box", "Gives a puzzle piece", "for the Fish Puzzle")):
+                    cv2.putText(frame, line, (x1 + 6, y1 + 18 + 22 * i), cv2.FONT_HERSHEY_SIMPLEX, 0.42,
+                                (240, 240, 240), 1, cv2.LINE_AA)
+                return
 
     def grab(self, x, y, w, h):
         frame = self.render()

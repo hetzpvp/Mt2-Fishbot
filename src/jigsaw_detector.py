@@ -535,6 +535,13 @@ class JigsawDetector:
             if confidence < min_conf:
                 diag.log("ANALYSIS", f"grid NOT found at the configured bounds {bounds}: structure score "
                                      f"{confidence:.2f} < {min_conf} ({detail})")
+                # The defined grid is no use now: the next whole window is
+                # searched at once, not _PUZZLE_RESEARCH_S after the last
+                # search. Diag 20261213_151033: that search ran on a black
+                # capture, the defined grid lay 10 px off this window's
+                # puzzle, and the bot paused after 4 misses in 1.5 s
+                # without looking again.
+                self._next_puzzle_search = 0.0
                 return JigsawGridResult(False, bounds, [], 0, confidence)
             if diag.ENABLED:
                 diag.trace("ANALYSIS", f"grid structure at {bounds}: {confidence:.2f} ({detail})")

@@ -1,7 +1,7 @@
 # Version configuration for MT2 Fishing Bot
 # Update this version number before each release
 
-VERSION = "2.1.1"
+VERSION = "2.1.2"
 
 # Version history:
 # 1.0.0 - Initial release with classic fishing support
@@ -26,3 +26,4 @@ VERSION = "2.1.1"
 # 2.0.8 - Fishing and jigsaw never answer invites mid-action, jigsaw waits for late pieces and answers the game's own questions, slow-PC and blinking-icon fixes
 # 2.1.0 - Translated into 10 languages, alerts when a bot stops on a problem, pauses when you move the mouse, safer bait counting, lighter jigsaw solver
 # 2.1.1 - Fish are dropped reliably again on GameForge servers, black screen captures and the horse quick skip no longer break drops
+# 2.1.2 - Fish Puzzle confirms the crate again when its tooltip covers the dialog, and finds the puzzle window when the defined grid does not fit

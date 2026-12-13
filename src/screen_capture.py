@@ -79,6 +79,29 @@ def frame_usable(frame) -> bool:
     return hi - int(sub.min()) > 3   # one flat color (a failed render), not a dark scene
 
 
+# A whole game window is never this black: the interface alone (taskbar,
+# inventory, chat) covers more of it.
+_WINDOW_BLACK_SHARE = 0.9
+
+
+def window_frame_usable(frame) -> bool:
+    """frame_usable for a capture of a whole game window, which also fails
+    a render that came out black but for the title bar. A window render on
+    Windows returned that now and then (diag 20261213_151033: mean 12.5,
+    the white title bar over a black game), and frame_usable passed it, as
+    the bar is no flat color. Not for crops: a part of the game can be
+    that dark."""
+    if not frame_usable(frame):
+        return False
+    h, w = frame.shape[:2]
+    if h * w < 64 * 64:
+        return True
+    step = max(1, int((h * w / 2500) ** 0.5))
+    sub = frame[::step, ::step]
+    level = sub.max(axis=2) if sub.ndim == 3 else sub
+    return float(np.count_nonzero(level < 8)) / level.size < _WINDOW_BLACK_SHARE
+
+
 def rects_overlap(a, b) -> bool:
     """Two (left, top, width, height) rectangles share at least one pixel."""
     ax, ay, aw, ah = a

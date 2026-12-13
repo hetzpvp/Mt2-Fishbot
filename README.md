@@ -1,11 +1,11 @@
-# MT2 Fishing Bot — v2.1.1
+# MT2 Fishing Bot — v2.1.2
 
 Free fishing-minigame bot for Metin2. No subscriptions, no licenses.
 **Built for educational and learning purposes only.**
 
-[Video tutorial](https://www.youtube.com/watch?v=kiR8BjUvBd8) · [Download v2.1.1](https://github.com/hetzpvp/Mt2-Fishbot/releases/latest) · [Discord server support](https://discord.gg/vZaHCRFqW7)
+[Video tutorial](https://www.youtube.com/watch?v=kiR8BjUvBd8) · [Download v2.1.2](https://github.com/hetzpvp/Mt2-Fishbot/releases/latest) · [Discord server support](https://discord.gg/vZaHCRFqW7)
 
-**Download v2.1.1:** [Windows .exe](https://github.com/hetzpvp/Mt2-Fishbot/releases/download/Mt2-Fishbot-v2.1.1/Fishing-Puzzle-Player-v2.1.1-windows.exe) · [Linux binary](https://github.com/hetzpvp/Mt2-Fishbot/releases/download/Mt2-Fishbot-v2.1.1/Fishing-Puzzle-Player-v2.1.1-linux.tar.gz) · [VirusTotal scan](https://www.virustotal.com/gui/file/7a496ba77174249ff1e9336782ec5f063e32c3150eb28ed92f6e102e6c404700) · [All releases](https://github.com/hetzpvp/Mt2-Fishbot/releases)
+**Download v2.1.2:** [Windows .exe](https://github.com/hetzpvp/Mt2-Fishbot/releases/download/Mt2-Fishbot-v2.1.2/Fishing-Puzzle-Player-v2.1.2-windows.exe) · [Linux binary](https://github.com/hetzpvp/Mt2-Fishbot/releases/download/Mt2-Fishbot-v2.1.2/Fishing-Puzzle-Player-v2.1.2-linux.tar.gz) · [VirusTotal scan](https://www.virustotal.com/gui/file/085a49ddf0896d0632365be7ad5558fa05ded80431f47477d4aa9efaaae07fee) · [All releases](https://github.com/hetzpvp/Mt2-Fishbot/releases)
 
 ![GUI](docs/gui_demo.png)
 
@@ -81,6 +81,7 @@ It contains what the bot did, what it saw (screenshots of the game window only, 
 
 ## Version history
 
+- **2.1.2** — Fish Puzzle confirms the crate again when its tooltip covers the dialog, and finds the puzzle window when the defined grid does not fit
 - **2.1.1** — Fish are dropped reliably again on GameForge servers, black screen captures and the horse quick skip no longer break drops
 - **2.1.0** — Translated into 10 languages, alerts when a bot stops on a problem, pauses when you move the mouse, safer bait counting, lighter jigsaw solver
 - **2.0.8** — Fishing and jigsaw never answer invites mid-action, jigsaw waits for late pieces and answers the game's own questions, slow-PC and blinking-icon fixes

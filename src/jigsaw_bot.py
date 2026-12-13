@@ -23,7 +23,7 @@ from i18n import N_, T, prefixed
 from humanize import Humanizer
 from input_backend import create_mouse_backend
 import screen_capture
-from screen_capture import WindowCapture, frame_usable
+from screen_capture import WindowCapture, frame_usable, window_frame_usable
 import inventory_layout
 import dialog_watch
 from utils import DEBUG_MODE_EN, DEBUG_PRINTS, get_project_root, get_resource_path, input_lock
@@ -1207,8 +1207,9 @@ class JigsawBot:
     def _capture_healthy(self, frame) -> bool:
         """False (after a short wait) while the window capture shows nothing
         usable — a black or failed frame is no board to act on. Stops the
-        worker when that lasts ``_CAPTURE_STOP_AFTER`` seconds."""
-        if frame_usable(frame):
+        worker when that lasts ``_CAPTURE_STOP_AFTER`` seconds. ``frame`` is
+        the whole window: black but for the title bar is no picture either."""
+        if window_frame_usable(frame):
             if self._capture_bad_since is not None:
                 diag.log("STATE", "capture usable again", tag=self.diag_tag)
                 self._status(T("Game window visible again — carrying on"))
@@ -3009,6 +3010,52 @@ class JigsawBot:
     _CALM_FOR = 30.0        # s without a foreign dialog: no invites around
     _PIECE_HIDDEN_BELOW = 0.3   # cursor piece confidence under which no piece is drawn there
 
+    _OPEN_TEXT_AFTER = 0.1      # s after the cursor left: the game has drawn the dialog without the tooltip
+    _OPEN_TEXT_STEP = 0.03      # s between the reads that must agree
+    _OPEN_TEXT_SETTLE = 0.3     # s at most until they do
+
+    def _retake_open_text(self, kind: str) -> None:
+        """The message line the dialog came up with, read again now that
+        the cursor rests on its Yes, while ``kind``'s text is not proven.
+        Read when the dialog came up, the cursor was still on what was
+        clicked, and that thing's tooltip can lie over the line: diag
+        20261213_151033 (GameForge DE, 800x600), the crate's tooltip
+        covered "Willst du das verwenden?", gone once the cursor was on Ja,
+        the line no longer read the same (distance 0.53), no Yes, and the
+        dialog stayed open for good. Called with the cursor just moved
+        onto Yes, before the rest there: the line taken is the one two
+        reads _OPEN_TEXT_STEP apart agree on, from _OPEN_TEXT_AFTER on (a
+        tooltip takes a frame or two to go); an invite that comes up over
+        the dialog during the rest still changes it before the Yes (chaos
+        round 8 replay). Costs ~0.13 s, only until the text is proven."""
+        if self.dry_run or self._text_on_open is None or self._own_texts.get(kind) or not self.running:
+            return
+        if np.count_nonzero(self._text_on_open) < self._TEXT_MIN_PIXELS:
+            return      # no line read when it came up: nothing it is held to (_own_dialog)
+        before = self._text_on_open
+        time.sleep(self._OPEN_TEXT_AFTER)
+        end = time.perf_counter() + self._OPEN_TEXT_SETTLE
+        last = self._text_mask()
+        while last is not None and self.running and time.perf_counter() < end:
+            time.sleep(self._OPEN_TEXT_STEP)
+            now = self._text_mask()
+            if now is None:
+                break
+            if self._text_distance(now, last) < self._SAME_TEXT:
+                last = now
+                break
+            last = now
+        if last is None:
+            return
+        if diag.ENABLED \
+                and np.count_nonzero(last) >= self._TEXT_MIN_PIXELS:
+            dist = self._text_distance(last, before)
+            if dist >= self._SAME_TEXT:
+                diag.log("DECISION", f"{kind} dialog's message line read again with the cursor on Yes: "
+                                     f"{dist:.2f} from its read when it came up (a tooltip over it then?)",
+                         tag=self.diag_tag)
+        self._text_on_open = last
+
     def _left_open_unproven_own(self, mask, known) -> bool:
         """A dialog found open that reads like none of the proven texts may
         still be the one the bot just asked for, of a kind not proven yet.
@@ -4355,6 +4402,10 @@ class JigsawBot:
             # The rest on Yes first, then the check, then the press: checked
             # before the rest, an invite that came up during it got the Yes
             # (chaos round 8 replay: up 6 ms after the check, accepted).
+            # (the crate's tooltip goes with the cursor: the line it may
+            # have covered is read again before the rest, so an invite
+            # that comes up during the rest still changes it)
+            self._retake_open_text("crate")
             self._hover()
             if not self._own_dialog("crate"):
                 # Someone else's dialog came up over the crate's (checked
